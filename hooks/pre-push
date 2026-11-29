@@ -1,0 +1,20 @@
+#!/bin/sh
+# Refuse a push that would publish a forbidden term. Turn the hook on once
+# in each clone with: git config core.hooksPath hooks
+#
+# Git gives one line per ref being pushed: local ref, local commit, remote
+# ref, remote commit. Each becomes the range of commits the push would
+# publish, and check.ps1 scans them along with the tracked files.
+zero=0000000000000000000000000000000000000000
+ranges=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  if [ "$remote_sha" = "$zero" ]; then
+    ranges="$ranges origin/main..$local_sha"
+  else
+    ranges="$ranges $remote_sha..$local_sha"
+  fi
+done
+[ -z "$ranges" ] && exit 0
+# shellcheck disable=SC2086
+exec pwsh -NoProfile -File "$(git rev-parse --show-toplevel)/check.ps1" $ranges

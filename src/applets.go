@@ -181,7 +181,7 @@ func (s *Server) appletWindow(ctx context.Context, r *http.Request, key string) 
 		if _, known := s.sources[source]; !ok || !known || !userNameRE.MatchString(name) {
 			return windowVM{}, false
 		}
-		if source == "hn" && s.hn != nil && s.hn.exclusions.author(name) {
+		if s.authorRemoved(source, name) {
 			return windowVM{}, false
 		}
 		p := s.profile(ctx, source, name)
@@ -195,6 +195,19 @@ func (s *Server) appletWindow(ctx context.Context, r *http.Request, key string) 
 }
 
 // --- profiles ---
+
+// authorRemoved reports whether the removal register removes an account on
+// a source, which every profile, replies list and lookup honours.
+func (s *Server) authorRemoved(source, name string) bool {
+	switch source {
+	case "hn":
+		return s.hn != nil && s.hn.exclusions.author(name)
+	case "lobsters":
+		lob, _ := s.sources["lobsters"].(*Lobsters)
+		return lob != nil && lob.exclusions.author(name)
+	}
+	return false
+}
 
 func (s *Server) profile(ctx context.Context, source, name string) *profileVM {
 	p := &profileVM{Source: source, Name: name, SourceLabel: s.sources[source].Label()}
@@ -253,6 +266,10 @@ func (s *Server) profile(ctx context.Context, source, name string) *profileVM {
 		}
 		u, err := lob.User(ctx, name)
 		if err != nil {
+			if errors.Is(err, errContentRemoved) {
+				p.Name, p.SiteURL, p.Error = "", "", "This content is no longer available."
+				return p
+			}
 			p.Error = userError(err, name, p.SourceLabel)
 			return p
 		}
@@ -559,7 +576,7 @@ func (s *Server) UserLookup(w http.ResponseWriter, r *http.Request) {
 
 // UserPage serves /user/{source}/{name}, a profile as a page of its own.
 func (s *Server) UserPage(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("source") == "hn" && s.hn != nil && s.hn.exclusions.author(r.PathValue("name")) {
+	if s.authorRemoved(r.PathValue("source"), r.PathValue("name")) {
 		contentGone(w)
 		return
 	}

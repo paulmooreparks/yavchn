@@ -83,14 +83,33 @@ func main() {
 	}
 	defer db.Close()
 
-	hn := NewHN()
-	hn.exclusions, err = loadContentExclusions(ctx, db)
+	register, err := loadRegister(ctx, db)
 	if err != nil {
-		slog.Error("load content exclusions", "err", err)
+		slog.Error("load removal register", "err", err)
 		os.Exit(1)
 	}
-	hn.StartBackgroundRefresh(ctx)
+	hn := NewHN()
+	hn.exclusions = register.view("hn")
 	lobsters := NewLobsters()
+	lobsters.exclusions = register.view("lobsters")
+	extract := NewExtractor(db)
+	extract.removals = register
+	// A new version of the register drops every cached copy it may now
+	// remove: the adapters' items, threads and profiles, which are filtered
+	// as they are fetched, and the stored articles it covers.
+	register.whenChanged(func(_, next *removals) {
+		hn.purge()
+		lobsters.purge()
+		if n, err := dropCovered(ctx, db, next); err != nil {
+			slog.Error("drop removed article copies", "err", err)
+		} else if n > 0 {
+			slog.Info("dropped removed article copies", "count", n)
+		}
+	})
+	// The first fetch runs before anything is served, so a removal merged
+	// while the instance was down applies from its first request.
+	register.Start(ctx)
+	hn.StartBackgroundRefresh(ctx)
 	lobsters.StartBackgroundRefresh(ctx)
 
 	sources := map[string]Source{
@@ -100,7 +119,6 @@ func main() {
 	// Ordered provider list for the discussion-finder (HN first, then Lobsters).
 	finders := []DiscussionProvider{hn, lobsters}
 
-	extract := NewExtractor(db)
 	extract.StartGC(ctx)
 
 	srv := NewServer(sources, finders, "hn", hn, tpl, extract, db)

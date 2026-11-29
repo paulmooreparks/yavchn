@@ -178,6 +178,16 @@ func NewHN() *HN {
 	}
 }
 
+// purge drops every cached item, thread and profile, for a new version of
+// the removal register, which threads and profiles are filtered by as they
+// are fetched. The story lists hold only IDs, which Item checks.
+func (h *HN) purge() {
+	h.items.Purge()
+	h.threads.Purge()
+	h.users.Purge()
+	h.authorStories.Purge()
+}
+
 // HNUser is the public profile firebaseio.com returns at /v0/user/{id}.
 // Submitted holds the ids of the user's stories, comments and polls,
 // newest first.

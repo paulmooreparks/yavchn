@@ -8,11 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
 
+// content_exclusions held the contributor removals the old takedown
+// commands made. The removal register (register.go) replaced it; it is read
+// once, to make a database's first register, and never written.
 const contentExclusionSchema = `
 CREATE TABLE IF NOT EXISTS content_exclusions (
  source TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
@@ -28,44 +30,40 @@ func checkSourceDocument(raw string) error {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")) {
-	case "news.ycombinator.com", "hacker-news.firebaseio.com", "hn.algolia.com",
+	case "news.ycombinator.com", "hacker-news.firebaseio.com", "hn.algolia.com", "lobste.rs", "www.lobste.rs",
 		"yavchn.com", "www.yavchn.com", "beta.yavchn.com", "yavchn.parkscomputing.com":
 		return errSourceDocument
 	}
 	return nil
 }
 
-// Exclusions are an immutable startup snapshot. Operator changes take effect
-// after a restart, which also discards the process's upstream content caches.
+// contentExclusions is one source adapter's view of the removal register.
+// Each check reads the version in force, so a new version applies at once;
+// the register also has the adapters drop their cached copies when it
+// changes (purge), since threads are filtered as they are fetched.
 type contentExclusions struct {
-	authors map[string]bool
-	items   map[string]bool
+	source string
+	now    func() *removals
 }
 
-func loadContentExclusions(ctx context.Context, db *sql.DB) (*contentExclusions, error) {
-	p := &contentExclusions{authors: map[string]bool{}, items: map[string]bool{}}
-	rows, err := db.QueryContext(ctx, `SELECT kind,value FROM content_exclusions WHERE source='hn'`)
-	if err != nil {
-		return nil, err
+func (p *contentExclusions) set() *removals {
+	if p == nil || p.now == nil {
+		return nil
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var kind, value string
-		if err := rows.Scan(&kind, &value); err != nil {
-			return nil, err
-		}
-		if kind == "author" {
-			p.authors[value] = true
-		} else if kind == "item" {
-			p.items[value] = true
-		}
-	}
-	return p, rows.Err()
+	return p.now()
 }
 
-func (p *contentExclusions) author(name string) bool       { return p != nil && p.authors[name] }
-func (p *contentExclusions) item(id string) bool           { return p != nil && p.items[id] }
+// A nil view, as an adapter built without a register has, removes nothing.
+func (p *contentExclusions) author(name string) bool {
+	return p != nil && p.set().author(p.source, name)
+}
+func (p *contentExclusions) item(id string) bool           { return p != nil && p.set().item(p.source, id) }
 func (p *contentExclusions) blocks(id, author string) bool { return p.item(id) || p.author(author) }
+
+// fixedExclusions is a view of one fixed version, for tests.
+func fixedExclusions(source string, r *removals) *contentExclusions {
+	return &contentExclusions{source: source, now: func() *removals { return r }}
+}
 
 // Copy retained nodes so filtering never mutates a cached thread. Replies by
 // other contributors survive in their original order when a parent is omitted.
@@ -90,10 +88,12 @@ func contentGone(w http.ResponseWriter) {
 	http.Error(w, "This content is no longer available.", http.StatusGone)
 }
 
-// Only HN is supported until another source implements these same gates.
-func runContentTakedown(ctx context.Context, db *sql.DB, args []string, out io.Writer) error {
-	usage := errors.New("usage: yavchn takedown author|item add|remove hn <value>, or author|item list; restart the service after changes")
-	if len(args) == 4 && args[0] == "author" && args[1] == "audit" && args[2] == "hn" && userNameRE.MatchString(args[3]) {
+// runAuthorAudit counts the stored article copies and private account
+// documents that mention an account name, and lists the copies as
+// article-hash lines ready for the register.
+func runAuthorAudit(ctx context.Context, db *sql.DB, args []string, out io.Writer) error {
+	usage := errors.New("usage: yavchn takedown author audit hn|lobsters <name>")
+	if len(args) == 4 && args[0] == "author" && args[1] == "audit" && removalSources[args[2]] && userNameRE.MatchString(args[3]) {
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		var articles, accounts int
@@ -114,13 +114,13 @@ func runContentTakedown(ctx context.Context, db *sql.DB, args []string, out io.W
 		if articles == 0 {
 			return nil
 		}
-		rows, err := db.QueryContext(ctx, `SELECT url_hash,url FROM articles WHERE instr(lower(title || ' ' || byline || ' ' || content),lower(?))>0`, args[3])
+		rows, err := db.QueryContext(ctx, `SELECT url FROM articles WHERE instr(lower(title || ' ' || byline || ' ' || content),lower(?))>0`, args[3])
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var key, raw string
-			if err := rows.Scan(&key, &raw); err != nil {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
 				rows.Close()
 				return err
 			}
@@ -129,68 +129,12 @@ func runContentTakedown(ctx context.Context, db *sql.DB, args []string, out io.W
 				rows.Close()
 				return err
 			}
+			// The address is shown without its query, which can hold a
+			// token; the hash line removes the whole address.
 			u.User, u.RawQuery, u.Fragment = nil, "", ""
-			fmt.Fprintf(out, "cache_key=%s cache_page=%s\n", key, u.String())
+			fmt.Fprintf(out, "article-hash %s  # %s\n", articleHash(raw), u.String())
 		}
 		return closeRows(rows)
 	}
-	if len(args) == 2 && args[1] == "list" {
-		rows, err := db.QueryContext(ctx, `SELECT source,value FROM content_exclusions WHERE kind=? ORDER BY source,value`, args[0])
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var source, value string
-			if err := rows.Scan(&source, &value); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "%s %s\n", source, value)
-		}
-		return rows.Err()
-	}
-	if len(args) != 4 || args[2] != "hn" || (args[1] != "add" && args[1] != "remove") {
-		return usage
-	}
-	value := args[3]
-	if args[0] == "author" && !userNameRE.MatchString(value) {
-		return usage
-	}
-	if args[0] == "item" {
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != value {
-			return usage
-		}
-	}
-	var err error
-	if args[1] == "add" {
-		_, err = db.ExecContext(ctx, `INSERT OR IGNORE INTO content_exclusions(source,kind,value,added_at) VALUES(?,?,?,?)`, args[2], args[0], value, time.Now().Unix())
-	} else {
-		_, err = db.ExecContext(ctx, `DELETE FROM content_exclusions WHERE source=? AND kind=? AND value=?`, args[2], args[0], value)
-	}
-	if err == nil {
-		fmt.Fprintln(out, "Exclusion updated. Restart the service to apply it and clear upstream memory caches.")
-	}
-	return err
-}
-
-// Resolve the stored URL internally so signed query strings need not be copied
-// into operator command logs. Excluding a URL clears its disposable cache.
-func runCacheExclusion(ctx context.Context, db *sql.DB, args []string, out io.Writer) error {
-	if len(args) != 2 || args[0] != "exclude" || len(args[1]) != 64 {
-		return errors.New("usage: yavchn takedown cache exclude <cache key from author audit>")
-	}
-	var raw string
-	if err := db.QueryRowContext(ctx, `SELECT url FROM articles WHERE url_hash=?`, args[1]).Scan(&raw); err != nil {
-		return err
-	}
-	pattern, err := exclusionPattern(raw)
-	if err != nil {
-		return err
-	}
-	n, err := addExclusion(ctx, db, pattern)
-	if err == nil {
-		fmt.Fprintf(out, "Stored URL excluded; discarded %d cached copies.\n", n)
-	}
-	return err
+	return usage
 }
