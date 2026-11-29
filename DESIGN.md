@@ -254,6 +254,28 @@ Changes come as pull requests. Claude drafts each one, with the lines to add or 
 
 Moving to the register needs a one-off export of the exclusions already in production's database into the first version of the file, before the database tables are retired.
 
+## Forbidden terms
+
+This repository is public and YAVCHN handles removal requests, so three kinds of value must never be committed here: the removal register's identifiers, anything from a requester's correspondence, and the hosting values in the private hosting handoff. `check.ps1` enforces that before every push, and a tracked pre-push hook runs it (Paul, through the Web Team Lead, 2026-11-30). Turn the hook on once in each clone with `git config core.hooksPath hooks`.
+
+The check reads a private list, one Go regular expression per line, from the file the environment variable `YAVCHN_FORBIDDEN_TERMS` gives, which on Paul's workstation is `~/.yavchn/forbidden-terms.txt`. Nobody edits that file. `tools/termlist` rewrites it on every run from the three private sources in Table 3, after fetching the register's repository, and it stops if the fetch fails, because a stale list would pass quietly.
+
+**Table 3** *Sources of the Forbidden-Terms List*
+
+| Source | Where it is kept | What it gives |
+| --- | --- | --- |
+| Removal register | A local clone of the private register repository, beside this one | Every identifier in every line the register has ever held, on every branch |
+| Infrastructure terms | `infrastructure-terms.txt` in that same repository | The production server's address, the Cloudflare account and tunnel IDs, the SSH key's fingerprint and the production image's ID |
+| Requester terms | `requester-terms.txt` beside the list, on the workstation only | Names, addresses and words from correspondence, which Paul adds by hand |
+
+*Note.* Reading every branch and the whole history covers a removal that is still waiting for Paul's approval and one that was later lifted. Requester terms stay out of the register's repository because production's read-only token can read everything in it. The register's hosts and article addresses are listed; `-addresses=false` leaves them out.
+
+The check then does two things. `TestNoForbiddenTermsInTrackedFiles` matches the list against every tracked file's path and text, with no path exempt. `tools/termscan` matches it against the message of every commit the push would publish and against every line those commits add, because the test cannot see a commit message or a term that one commit added and a later one removed. It does not read the lines a commit removes. Each of those was added either by a commit in the same push, where it is reported, or by one that is already public, and reading them would block the very commit that takes a term out. Both report the file, the line and the number of the list's entry, and never the matched words.
+
+A plain `go test` prints only `ok` when the test skips for want of the variable, so the test alone proves nothing. `check.ps1` refuses to run without the variable and fails unless the test's own PASS line is present. When a commit that is not yet public has a hit, rewrite that commit before pushing.
+
+The old Cloudflare tunnel's ID was published in this repository's history on 26 May 2026 and stayed in `docs/USER-ACCOUNTS.md` until 30 November 2026. Paul decided to remove it from the file and leave the history alone. A scan of the whole history (`go run ./tools/termscan -- --all`) therefore reports it in the two commits that added it, and the check before a push does not.
+
 ## Installable web app
 
 The shared page head links a web app manifest with a stable root identity, root scope, and standalone display. Launching at the root respects the existing browsing preference. PNG install icons derive from the existing logo, with a separate Apple touch icon. Installation uses the browser's native controls. No service worker intercepts requests or caches user-specific HTML; feeds and articles continue using the existing network and server-cache behavior. The app does not promise offline reading. This follows the current [installation requirements](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable).
