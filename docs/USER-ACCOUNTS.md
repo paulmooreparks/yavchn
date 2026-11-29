@@ -73,7 +73,7 @@ Accounts reached production on 2026-10-04, with GitHub, email links, and passkey
 
 The production GitHub OAuth callback will be `https://yavchn.com/auth/github/callback`. Production sessions must use host-only cookies on `yavchn.com`. Authentication return URLs must not be derived from an unvalidated request hostname.
 
-Paul will create proxied CNAME records for `@` and `www` in the `yavchn.com` Cloudflare zone, targeting `b2594007-2b75-4103-bfbc-f54f7754f62a.cfargotunnel.com`. The zone must belong to the same Cloudflare account as the existing tunnel. These DNS records and the local ingress configuration are separate requirements.
+Paul will create proxied CNAME records for `@` and `www` in the `yavchn.com` Cloudflare zone, targeting the existing tunnel's `cfargotunnel.com` address, which is in the private hosting handoff. The zone must belong to the same Cloudflare account as the existing tunnel. These DNS records and the local ingress configuration are separate requirements.
 
 A redirect from the original hostname remains a proposal. Browser-local pins, reading progress, and preferences cannot be read by the new origin. A migration path must precede a forced redirect so users can retain their existing data. The proposed transition offers an explicit transfer from the original site, then introduces a redirect preserving the path and query string after the new domain and migration have been verified. Installed web apps also belong to their original origin and need separate migration guidance.
 
