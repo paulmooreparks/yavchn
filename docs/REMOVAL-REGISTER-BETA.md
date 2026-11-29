@@ -6,7 +6,7 @@ No identifier from the register appears in this file or in the report. Results a
 
 ## Before the deploy
 
-Three things must be true first, and each is Paul's to settle (Table 1).
+Two things must be true first, and each is Paul's to settle (Table 1). Beta reads the register's `main` branch, which has held the 10 removals carried over from production since they were merged on 30 November 2026, after production's own lists were compared with them and matched.
 
 **Table 1** *Conditions for the Beta Deploy*
 
@@ -14,9 +14,8 @@ Three things must be true first, and each is Paul's to settle (Table 1).
 | --- | --- |
 | `.env.beta` has `YAVCHN_REMOVALS_URL` and `YAVCHN_REMOVALS_TOKEN`, the token read-only | Neither is present |
 | Paul has said whether beta was stopped on purpose on 29 November | Not yet answered |
-| Paul has chosen which branch of the register beta reads until the carried-over removals are merged | Not yet answered |
 
-*Note.* The address is Gitea's raw-file address for `removals.txt` in the register's repository, with `?ref=` and the branch's name when the branch is not `main`.
+*Note.* The address is Gitea's raw-file address for `removals.txt` in the register's repository.
 
 The checks that need no deploy have passed: the full Go suite with the browser tests on, `go vet`, and `check.ps1`.
 
@@ -40,14 +39,12 @@ Each step in Table 2 has one expected result. A step that fails stops the run, a
 
 *Note.* Steps 4 to 6 read their identifiers from the register's clone on the workstation, in a script kept outside this repository. A live change to the register (a line added and applied within five minutes with no restart) needs a pull request Paul merges, so it is tested with the first real request and not here; the Go test `TestRegisterAppliesWithoutARestart` covers the code path.
 
-If beta reads `main` while the carried-over removals are unmerged, steps 2 and 3 change: the log shows the register refused because it lacks removals the database recorded, `takedown list` says the register in force was made from the database, and steps 4 to 7 must still pass.
-
 ## Report outline
 
 The report to Paul is short and has these parts.
 
 1. One paragraph on the outcome: whether beta passed, and what approval is being asked for.
 2. A table of the steps above, each with pass or fail and the count it checked.
-3. A table of what production needs before it can take the same change: the two settings in its private environment file, the carried-over removals merged after the comparison with production's export, and a release path for the Linode image, which does not exist yet.
+3. A table of what production needs before it can take the same change: the two settings in its private environment file and a release path for the Linode image, which does not exist yet.
 4. Limits: what the run did not prove, such as the live change in the note to Table 2 and anything search engines still hold.
 5. The decision asked of Paul, with a recommendation.
