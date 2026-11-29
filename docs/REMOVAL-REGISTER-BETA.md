@@ -39,6 +39,40 @@ Each step in Table 2 has one expected result. A step that fails stops the run, a
 
 *Note.* Steps 4 to 6 read their identifiers from the register's clone on the workstation, in a script kept outside this repository. A live change to the register (a line added and applied within five minutes with no restart) needs a pull request Paul merges, so it is tested with the first real request and not here; the Go test `TestRegisterAppliesWithoutARestart` covers the code path.
 
+## Results of the run on 30 November 2026
+
+Beta passed every step (Table 3). Paul added the two settings and said beta's stop on 29 November was deliberate, so both conditions in Table 1 were met before the deploy. Beta was built from commit 731e5a5 and was left running on the register's `main` with all 10 removals in force.
+
+**Table 3** *Results of the Beta Test Steps*
+
+| Step | Result | What was counted |
+| --- | --- | --- |
+| 1 | Pass | The database held 10 removals before the deploy: 8 items, 1 author and 1 article, the same as the register |
+| 2 | Pass | One "removal register applied" line with 10 removals, and no error line |
+| 3 | Pass | The register in force is from the repository, with 10 lines |
+| 4 | Pass | 8 of 8 item story pages, 8 of 8 windows and 8 of 8 discussions return 410 with both headers; 1 of 1 author profile and 1 of 1 replies request do the same |
+| 5 | Pass | The 1 removed article shows the neutral notice with `noindex` and no archive link |
+| 6 | Pass | 7 of 7 surrounding discussions load with other authors' comments (28 to 566 each) and no removed comment or name; the 1 surrounding story the removed author wrote returns 410 |
+| 7 | Pass | The sign-in page, the front page and one ordinary story work |
+| 8 | Pass, on a copy | With the register unreachable, the removal still applied from the stored copy, with one fetch error in the log |
+| 9 | Pass, on a copy | With the register reachable again and unchanged, there was no new "applied" line |
+
+*Note.* Steps 1 to 7 ran against beta.yavchn.com. Steps 8 and 9 and the cases in Table 4 ran in a scratch container on the workstation, with the same image, a copy of beta's database from before the deploy and a register served from a local file, so that neither beta nor the register's repository was changed to test a failure. Beta's database was backed up first, to `~/.yavchn/backups/beta-20261130-before-register`, and the image beta ran before is kept as `yavchn:beta-before-register-20261130`.
+
+**Table 4** *Further Cases Run in the Scratch Container*
+
+| Case | Result |
+| --- | --- |
+| A database with its old removals meets a register that lacks 1 of them | Refused with an error that gives the count; the 10 old removals stayed in force and the dropped item still returned 410 |
+| The same database meets the full register | Applied; the register in force became the repository's |
+| A register with one line of an unknown kind | Refused whole, with the line's number; the 10 removals stayed in force |
+| A register without one line, after the repository's version is in force | Applied with 9 lines, and 10 again when the line returned |
+| A Lobsters item and a Lobsters author added | Applied; the story's page, window and discussion and the author's profile returned 410, and a thread of 5 comments showed the other 4 without the author's name |
+
+*Note.* The fourth case is the register working as designed: once the repository's version is in force, removing a line lifts that removal, which is why Paul merges every change. Only the takeover from a database's old removals refuses a shorter register. The Lobsters case used a live story and commenter chosen at the time, and the test files were deleted afterwards.
+
+The run showed one thing worth knowing. YAVCHN fetches the register before it starts listening, so with the register unreachable the scratch container took about four seconds longer to start. The fetch's time limit is 15 seconds, which is the longest a start can be held up.
+
 ## Report outline
 
 The report to Paul is short and has these parts.
