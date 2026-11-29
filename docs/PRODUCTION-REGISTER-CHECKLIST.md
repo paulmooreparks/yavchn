@@ -15,6 +15,8 @@ The server's address and its deployment folder are in the private hosting handof
 
 *Note.* The same image also has the tags `sha-5e7b238` and `latest`. The server uses only `v1.0.0`.
 
+Steps 3 to 6 below can be run as one script, `deploy/production-register.sh`, which Paul asked for on 30 November 2026. It does the same things in the same order, prints each step, stops before anything changes if a check fails, and puts `compose.yml` back and starts the old image if anything fails after the edit. Run it with `--dry-run` first, which does every check and changes nothing. The steps stay written out here as the record of what the script does and as the way to do it by hand.
+
 ## 1. Create production's token
 
 In Gitea, sign in as the read-only user that beta's token belongs to, and create a second access token named for production, with read access to repositories and no other permission. Copy it once; it goes only into `app.env` in the next step.
