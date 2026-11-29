@@ -140,7 +140,7 @@ func (l *Lobsters) FindByURL(ctx context.Context, rawURL string) ([]Submission, 
 	target := normalizeURL(rawURL)
 	var out []Submission
 	for _, s := range raw {
-		if normalizeURL(s.URL) != target {
+		if normalizeURL(s.URL) != target || l.exclusions.blocks(s.ShortID, s.submitter()) {
 			continue
 		}
 		out = append(out, Submission{

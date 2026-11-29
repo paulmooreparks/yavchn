@@ -121,12 +121,14 @@ func (s *lobstersStory) toItem() *Item {
 
 // Lobsters implements Source for Lobsters (lobste.rs).
 type Lobsters struct {
-	http *http.Client
-	sf   singleflight.Group
+	exclusions *contentExclusions // the removal register's Lobsters lines
+	http       *http.Client
+	sf         singleflight.Group
 
 	mu          sync.RWMutex
 	listIDs     map[string][]string
 	listFetched map[string]time.Time
+	listFull    map[string]bool             // whether Lobsters returned a full page, before removed stories were left out
 	listCache   map[string]map[string]*Item // per-tab id → item (filled during list fetch so Item() is a cache hit)
 
 	items   *expirable.LRU[string, *Item]
@@ -170,6 +172,9 @@ func (l *Lobsters) getJSON(ctx context.Context, path string, into any) error {
 // User returns a user's public profile and their recent stories, cached
 // like items.
 func (l *Lobsters) User(ctx context.Context, name string) (*LobstersUser, error) {
+	if l.exclusions.author(name) {
+		return nil, errContentRemoved
+	}
 	if u, ok := l.users.Get(name); ok {
 		return u, nil
 	}
@@ -181,10 +186,12 @@ func (l *Lobsters) User(ctx context.Context, name string) (*LobstersUser, error)
 		var stories []lobstersStory
 		if err := l.getJSON(ctx, "/~"+url.PathEscape(name)+"/stories.json", &stories); err == nil {
 			for i := range stories {
-				if i == 20 {
+				if len(u.Stories) == 20 {
 					break
 				}
-				u.Stories = append(u.Stories, stories[i].toItem())
+				if !l.exclusions.item(stories[i].ShortID) {
+					u.Stories = append(u.Stories, stories[i].toItem())
+				}
 			}
 		}
 		return &u, nil
@@ -205,12 +212,28 @@ func NewLobsters() *Lobsters {
 		},
 		listIDs:     make(map[string][]string),
 		listFetched: make(map[string]time.Time),
+		listFull:    make(map[string]bool),
 		listCache:   make(map[string]map[string]*Item),
 		items:       expirable.NewLRU[string, *Item](itemCacheCap, nil, itemTTL),
 		threads:     expirable.NewLRU[string, *StoryThread](threadCacheCap, nil, threadTTL),
 		users:       expirable.NewLRU[string, *LobstersUser](userCacheCap, nil, itemTTL),
 		threadRate:  newRateLimiter(30, 60*time.Second),
 	}
+}
+
+// purge drops every cached list, item, thread and profile, for a new
+// version of the removal register, which they are filtered by as they are
+// fetched.
+func (l *Lobsters) purge() {
+	l.mu.Lock()
+	clear(l.listIDs)
+	clear(l.listFetched)
+	clear(l.listFull)
+	clear(l.listCache)
+	l.mu.Unlock()
+	l.items.Purge()
+	l.threads.Purge()
+	l.users.Purge()
 }
 
 // --- Source interface ---
@@ -246,15 +269,19 @@ func (l *Lobsters) StoryIDs(ctx context.Context, tab string, page int, revalidat
 	l.mu.RLock()
 	fetched := l.listFetched[cacheKey]
 	ids := l.listIDs[cacheKey]
+	full := l.listFull[cacheKey]
 	l.mu.RUnlock()
 	if !revalidate && !fetched.IsZero() && time.Since(fetched) < topStoriesTTL {
-		return ids, len(ids) >= lobstersPageSize, nil
+		return ids, full, nil
 	}
 	got, err := l.refreshPage(ctx, tab, page)
 	if err != nil {
 		return nil, false, err
 	}
-	return got, len(got) >= lobstersPageSize, nil
+	l.mu.RLock()
+	full = l.listFull[cacheKey]
+	l.mu.RUnlock()
+	return got, full, nil
 }
 
 func (l *Lobsters) refreshPage(ctx context.Context, tab string, page int) ([]string, error) {
@@ -306,16 +333,20 @@ func (l *Lobsters) fetchPage(ctx context.Context, tab string, page int) ([]strin
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, err
 	}
-	ids := make([]string, len(raw))
+	ids := make([]string, 0, len(raw))
 	byID := make(map[string]*Item, len(raw))
-	for i, s := range raw {
-		ids[i] = s.ShortID
+	for _, s := range raw {
+		if l.exclusions.blocks(s.ShortID, s.submitter()) {
+			continue
+		}
+		ids = append(ids, s.ShortID)
 		byID[s.ShortID] = s.toItem()
 	}
 	cacheKey := fmt.Sprintf("%s:%d", tab, page)
 	l.mu.Lock()
 	l.listIDs[cacheKey] = ids
 	l.listFetched[cacheKey] = time.Now()
+	l.listFull[cacheKey] = len(raw) >= lobstersPageSize
 	l.listCache[cacheKey] = byID
 	l.mu.Unlock()
 	// Warm the per-item LRU too so cross-tab navigation hits cache.
@@ -327,7 +358,12 @@ func (l *Lobsters) fetchPage(ctx context.Context, tab string, page int) ([]strin
 
 // --- single item fetching ---
 
+// Item is a story. A story the removal register removes, by its ID or its
+// submitter, is refused before the cache is consulted and never cached.
 func (l *Lobsters) Item(ctx context.Context, id string) (*Item, error) {
+	if l.exclusions.item(id) {
+		return nil, errContentRemoved
+	}
 	if item, ok := l.items.Get(id); ok {
 		return item, nil
 	}
@@ -341,6 +377,9 @@ func (l *Lobsters) Item(ctx context.Context, id string) (*Item, error) {
 		return nil, err
 	}
 	item := v.(*Item)
+	if l.exclusions.author(item.By) {
+		return nil, errContentRemoved
+	}
 	l.items.Add(id, item)
 	return item, nil
 }
@@ -397,6 +436,9 @@ func (l *Lobsters) ItemsParallel(ctx context.Context, ids []string) []*Item {
 // --- thread / discussion fetching ---
 
 func (l *Lobsters) StoryThread(ctx context.Context, id, requesterIP string) (*StoryThread, error) {
+	if l.exclusions.item(id) {
+		return nil, errContentRemoved
+	}
 	if thread, ok := l.threads.Get(id); ok {
 		return thread, nil
 	}
@@ -434,10 +476,18 @@ func (l *Lobsters) fetchThread(ctx context.Context, id string) (*StoryThread, er
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, err
 	}
+	story := raw.toItem()
+	if l.exclusions.author(story.By) {
+		return nil, errContentRemoved
+	}
 	// Also warm the per-item cache so a subsequent Item() lookup hits.
-	l.items.Add(id, raw.toItem())
+	l.items.Add(id, story)
 
-	return assembleLobstersThread(id, raw.Comments), nil
+	// Removed comments are left out, and other people's replies to them
+	// keep their place.
+	st := assembleLobstersThread(id, raw.Comments)
+	st.Comments = l.exclusions.comments(st.Comments)
+	return st, nil
 }
 
 // assembleLobstersThread builds the comment tree from Lobsters' flat

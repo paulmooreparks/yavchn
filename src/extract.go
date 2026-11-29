@@ -52,11 +52,12 @@ func (e *upstreamHTTPError) Error() string {
 }
 
 type Extractor struct {
-	db     *sql.DB
-	sf     singleflight.Group
-	client *http.Client
-	sem    chan struct{}
-	rate   *rateLimiter
+	db       *sql.DB
+	removals *removalRegister // the register's article, host and article-hash lines; nil removes nothing
+	sf       singleflight.Group
+	client   *http.Client
+	sem      chan struct{}
+	rate     *rateLimiter
 }
 
 type Article struct {
@@ -184,20 +185,15 @@ func (e *Extractor) kickRevalidate(hash, rawURL string) {
 	}()
 }
 
-// checkExcluded reports errExcluded for an article its publisher asked the
-// reader not to show (takedown.go). Failing to read the list refuses the
-// article too, since showing an excluded one breaks a promise.
+// checkExcluded reports errExcluded for an article the removal register
+// says the reader must not show (register.go).
 func (e *Extractor) checkExcluded(ctx context.Context, rawURL string) error {
 	// Source documents can include whole discussions and profiles. They must
 	// use the source adapter's exclusion gates rather than raw extraction.
 	if err := checkSourceDocument(rawURL); err != nil {
 		return err
 	}
-	no, err := excluded(ctx, e.db, rawURL)
-	if err != nil {
-		return fmt.Errorf("checking the reader's exclusions: %w", err)
-	}
-	if no {
+	if e.removals.now().excludes(rawURL) {
 		return errExcluded
 	}
 	return nil

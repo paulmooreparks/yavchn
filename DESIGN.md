@@ -99,7 +99,9 @@ YAVCHN owns the action priorities, reader toolbar, metadata placement, URL state
 
 ### Control audit and accepted implementation
 
-The responsive layout was accepted after local review on port 8080. No control in the supplied desktop screenshot is discarded. The mockup's simplified feed and window menus are not carried into the application. The following inventory records the actual destinations.
+The responsive layout was accepted after local review on port 8080. No control in the supplied desktop screenshot is discarded. The mockup's simplified feed and window menus are not carried into the application. Every existing control kept a place in the responsive layout, as Table 1 shows.
+
+**Table 1** *Responsive Treatment of Existing Controls*
 
 | Existing control or information | Responsive treatment |
 | --- | --- |
@@ -225,6 +227,32 @@ Pinned, and a collection shown alone, have a fifth order, Your order, at `?sort=
 ## Contributor content requests
 
 Contributor removal requests use persistent, source-scoped author and item exclusions, loaded before upstream background fetching. The first supported source is Hacker News. Exclusions cover direct readers, discussions, profiles, replies and search; omitted comment parents do not remove other authors' replies. Removed direct resources return 410 and noindex. HN source documents use the source adapter instead of the generic article extractor. Operator commands, restart requirements, restore safeguards and remaining policy decisions are recorded in [Content removal requests](docs/CONTENT-REQUESTS.md).
+
+## Removal register
+
+This design was agreed on 2026-11-25, after production moved to Linode and a removal request needed Paul to paste commands into an SSH session. It replaces the database exclusion tables and the `takedown add` and `remove` commands as the way removals are made.
+
+Every removal YAVCHN keeps is a line in one file, the removal register, in a private repository on Paul's Gitea (git.parkscomputing.com). The register is the only source of truth. Beta and production both read it, so a removal applies everywhere at once, and because it lives outside the database, restoring a backup can never bring removed content back. Git history records when each line was added and by whose approval. Commit messages and the file hold only identifiers, never the requester's name, address or correspondence, which stay in Paul's private records as the removal procedure already requires.
+
+YAVCHN removes content and never edits it (Paul, 2026-11-25). A comment or story holding personal data is removed whole; there is no partial redaction. Five kinds of line cover every request in the removal procedure, from one comment to a whole site (Table 2).
+
+**Table 2** *Kinds of Line in the Removal Register*
+
+| Kind | Value | Removes |
+| --- | --- | --- |
+| `item` | A source and the item's ID, such as `hn 12345` or `lobsters abc123` | One story or comment, wherever it would appear |
+| `author` | A source and an account name | Everything that account wrote, its profile and its replies |
+| `article` | An article's address | The reader's copy of one article |
+| `host` | A host | The reader's copies of a whole site and its subdomains |
+| `cached` | A cache key from the audit command | The one stored article copy behind that key, for an address that should not be copied into a file |
+
+Item and author lines cover Hacker News and Lobsters, so Lobsters gains the gates Hacker News already has: its stories, comments, profiles and search results honour them, and a removed page returns 410 with `noindex` (Paul, 2026-11-25).
+
+YAVCHN fetches the register itself, through Gitea's documented API with a read-only token held in each instance's private environment file, at startup and every five minutes. A new version applies without a restart: YAVCHN swaps in the new set of removals at once, clears its in-memory copies of upstream items, threads and profiles, and deletes the stored article copies a new `article`, `host` or `cached` line covers. The last version applied is kept in the database, so an instance that starts while Gitea is unreachable still honours every removal it knew. A version with any line YAVCHN cannot read is refused whole and logged, and the previous version stays in force, so a typo can never lift a removal. Removing a line restores the content, which is how a requester's change of mind is handled.
+
+Changes come as pull requests. Claude drafts each one, with the lines to add or remove and a commit message that says only what kind of request it answers, and Paul approves it by merging; Claude never merges, though the session's Gitea account could. Once merged, the change reaches both sites within five minutes, after which Claude checks the public pages and drafts the reply. The command line keeps `list`, which prints the register in force, and the audit commands, which only read.
+
+Moving to the register needs a one-off export of the exclusions already in production's database into the first version of the file, before the database tables are retired.
 
 ## Installable web app
 
