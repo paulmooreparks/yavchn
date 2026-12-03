@@ -22,6 +22,14 @@
    inside the layout; the README shows one. */
 (function () {
   'use strict';
+  /* Queued frames and resize deliveries report to pudl-settle.js when the
+     page loaded it first, so pudlSettled() knows when this script has
+     finished (docs/SETTLED.md). Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var requestAnimationFrame = pudlBusy ? pudlBusy.frame : function (fn) { return window.requestAnimationFrame(fn); };
+  var cancelAnimationFrame = pudlBusy ? pudlBusy.cancelFrame : function (id) { window.cancelAnimationFrame(id); };
+  var later = pudlBusy ? pudlBusy.timeout : function (fn, ms) { return window.setTimeout(fn, ms); };
+  var unlater = pudlBusy ? pudlBusy.cancelTimeout : function (id) { window.clearTimeout(id); };
 
   var STEP = 16;          // px per arrow key
   var STEP_BIG = 64;      // px per arrow key with Shift
@@ -100,7 +108,7 @@
     var startX = e.clientX, lastX = startX;
     var startW = width(p);
     var original = p.layout.style.getPropertyValue('--md-sidebar-w');
-    clearTimeout(timers.get(p.handle));
+    unlater(timers.get(p.handle));
     var l = limits(p);
     var sign = rtl(p) ? -1 : 1;
     var moved = false, frame = 0;
@@ -157,8 +165,8 @@
     else return;
     e.preventDefault();
     set(p, w, l);
-    clearTimeout(timers.get(p.handle));
-    timers.set(p.handle, setTimeout(function () { announce(p, false); }, QUIET));
+    unlater(timers.get(p.handle));
+    timers.set(p.handle, later(function () { announce(p, false); }, QUIET));
   });
 
   function syncAll() {
@@ -180,6 +188,12 @@
    never change presentation until the host renders the accepted state. */
 (function () {
   'use strict';
+  /* Queued frames and resize deliveries report to pudl-settle.js when the
+     page loaded it first, so pudlSettled() knows when this script has
+     finished (docs/SETTLED.md). Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var ResizeObserver = function (fn) { return pudlBusy ? pudlBusy.ResizeObserver(fn) : new window.ResizeObserver(fn); };
+  var later = pudlBusy ? pudlBusy.timeout : function (fn, ms) { return window.setTimeout(fn, ms); };
   var records = new Map(), uid = 0, requestId = 0;
   function number(el, name, fallback) {
     var raw = el.getAttribute(name), n = raw === null || raw.trim() === '' ? NaN : Number(raw);
@@ -469,7 +483,7 @@
        what the reader came for; the click is carried out first. */
     p.side.addEventListener('click', function (e) {
       if (!p.peek || !e.target.closest || !e.target.closest('a[href]')) return;
-      setTimeout(function () { closePeek(p); }, 0);
+      later(function () { closePeek(p); }, 0);
     });
     p.handle.addEventListener('focus', function () { if (byKeyboard && !p.closing) openPeek(p); });
   }
@@ -540,7 +554,7 @@
         return (c && c !== 'false') || a.parentElement.classList.contains('active');
       })[0];
       var stop = focused >= 0 ? l.items[focused] : current || l.items[0];
-      l.items.forEach(function (a) { a.tabIndex = a === stop ? 0 : -1; });
+      l.items.forEach(function (a) { var value = a === stop ? 0 : -1; if (a.getAttribute('tabindex') !== String(value)) a.tabIndex = value; });
     });
   }
   document.addEventListener('keydown', function (e) {
@@ -558,7 +572,7 @@
     else if (e.key === 'End') next = items.items[items.items.length - 1];
     else return;
     e.preventDefault();
-    items.items.forEach(function (x) { x.tabIndex = x === next ? 0 : -1; });
+    items.items.forEach(function (x) { var value = x === next ? 0 : -1; if (x.getAttribute('tabindex') !== String(value)) x.tabIndex = value; });
     next.focus();
   });
   document.addEventListener('focusout', function (e) {

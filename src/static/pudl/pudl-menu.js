@@ -16,6 +16,11 @@
        panel with no button opens as a palette near the top of the window. */
 (function () {
   'use strict';
+  /* Queued frames and resize deliveries report to pudl-settle.js when the
+     page loaded it first, so pudlSettled() knows when this script has
+     finished (docs/SETTLED.md). Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var requestAnimationFrame = pudlBusy ? pudlBusy.frame : function (fn) { return window.requestAnimationFrame(fn); };
 
   var GAP = 4;          // px between the button and the panel
   var EDGE = 8;         // px the panel keeps from the edges of the window
@@ -40,6 +45,8 @@
     if (ctl.getClientRects().length) return ctl;
     /* An item a folding status area has folded is stood in for by the
        area's Status item (0.97.0). */
+    var bar = ctl.closest('.win-bar');
+    if (bar && ctl.hasAttribute('data-win-tab-over')) { var bm = bar.querySelector(':scope > .win-bar-more'); if (bm && bm.getClientRects().length) return bm; }
     var area = ctl.closest('.status-area[data-status-fold]');
     if (area) { var sf = area.querySelector(':scope > .status-fold'); return sf && sf.getClientRects().length ? sf : ctl; }
     if (!ctl.closest('.toolbar')) return ctl;
@@ -56,9 +63,10 @@
      panel of any content anchored to the control that opened it, which is
      placed as a menu is but has no rows to move through. */
   var PLACED = '.menu-panel, .popover';
-  var openPanels = new Set(Array.prototype.filter.call(document.querySelectorAll(PLACED), isOpen));
-  function placed(el) { return !!(el && el.classList && (el.classList.contains('menu-panel') || el.classList.contains('popover'))); }
+  var openPanels = new Set(Array.prototype.filter.call(document.querySelectorAll(PLACED), function (p) { return placed(p) && isOpen(p); }));
+  function placed(el) { return !!(el && el.classList && !el.hasAttribute('data-start') && (el.classList.contains('menu-panel') || el.classList.contains('popover'))); }
   var opening = new WeakSet();
+  var besideSides = new WeakMap();
 
   var insets;
   function viewport() {
@@ -139,7 +147,16 @@
     if (beside) {
       fitHeight(panel, v.bottom - v.top - EDGE * 2, natural);
       var width = panel.offsetWidth;
-      panel.style.left = Math.max(v.left, Math.min(v.right - width, r.right + width + EDGE <= v.right ? r.right - 2 : r.left - width + 2)) + 'px';
+      var parent = btn.closest(PLACED);
+      var side = parent && parent.getAttribute('data-menu-placement') === 'beside' ? besideSides.get(parent) : null;
+      if (!side) side = getComputedStyle(btn).direction === 'rtl' ? 'left' : 'right';
+      var left = r.left - width + 2, right = r.right - 2;
+      var fitsLeft = left >= v.left + EDGE, fitsRight = right + width <= v.right - EDGE;
+      /* Keep the chain moving outward, including after an earlier edge
+         flip. Reverse only when its preferred side lacks room. */
+      if (side === 'left' ? !fitsLeft && fitsRight : !fitsRight && fitsLeft) side = side === 'left' ? 'right' : 'left';
+      besideSides.set(panel, side);
+      panel.style.left = Math.max(v.left, Math.min(v.right - width, side === 'left' ? left : right)) + 'px';
       panel.style.top = Math.max(v.top + EDGE, Math.min(r.top - 6, v.bottom - panel.offsetHeight - EDGE)) + 'px';
       panel.scrollTop = scroll;
       cues(panel);
@@ -212,6 +229,11 @@
        below the element or above it, never over it (0.81.1); one opened
        at a point opens below the point or above it. */
     var downAt = at.bottom != null ? at.bottom : at.y, upAt = at.top != null ? at.top : at.y;
+    /* A keyboard target may remain outside the visual viewport after a
+       host restores focus without scrolling. Clamp either opening edge,
+       as horizontal point placement already does. */
+    downAt = Math.max(v.top + EDGE, Math.min(downAt, v.bottom - EDGE));
+    upAt = Math.max(v.top + EDGE, Math.min(upAt, v.bottom - EDGE));
     var below = Math.max(0, v.bottom - downAt - EDGE), above = Math.max(0, upAt - v.top - EDGE);
     var down = below >= natural || below >= above;
     fitHeight(panel, down ? below : above, natural);
@@ -367,19 +389,19 @@
   }
 
   document.addEventListener('input', function (e) {
-    if (e.target.matches && e.target.matches('.menu-panel .md-filter')) applyFilter(e.target);
+    if (e.target.matches && !e.target.closest('[data-start]') && e.target.matches('.menu-panel .md-filter')) applyFilter(e.target);
   });
 
   document.addEventListener('keydown', function (e) {
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     var t = e.target;
-    if (!t || !t.closest) return;
+    if (!t || !t.closest || t.closest('[data-start]')) return;
 
     /* Down on a menu button opens its panel if need be and moves into it. */
     var btn = t.closest('.menu-btn[popovertarget]');
     if (btn && e.key === 'ArrowDown') {
       var target = document.getElementById(btn.getAttribute('popovertarget'));
-      if (!target) return;
+      if (!target || target.hasAttribute('data-start')) return;
       e.preventDefault();
       if (!isOpen(target)) target.showPopover();
       /* The toggle event that places a panel comes a moment later, and a
@@ -562,18 +584,220 @@
      submenu and Left closes it, Enter and Space choose, and Escape closes
      one level. A press outside, Tab, or the window losing focus closes the
      menu, and focus goes back to where it was. Shift with a right-click
-     leaves the browser's own menu to open. */
+     uses the same application menu (0.109.0). */
   var MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || '');
   function keyShown(k) {
     var parts = k.split('+'), key = parts.pop();
     if (MAC) {
-      var sym = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Mod: '⌘' };
+      var sym = { Ctrl: 'âŒƒ', Alt: 'âŒ¥', Shift: 'â‡§', Mod: 'âŒ˜' };
       return ['Ctrl', 'Alt', 'Shift', 'Mod'].filter(function (m) { return parts.indexOf(m) >= 0; }).map(function (m) { return sym[m]; }).join('') + key;
     }
     return parts.map(function (m) { return m === 'Mod' ? 'Ctrl' : m; }).concat(key).join('+');
   }
   function keyAria(k) {
     return k.split('+').map(function (p) { return p === 'Mod' ? (MAC ? 'Meta' : 'Control') : p === 'Ctrl' ? 'Control' : p; }).join('+');
+  }
+
+  /* The transport is chosen once for each operation. A rejected host
+     operation is never retried against the browser clipboard. */
+  var clipboardTransport = null;
+  var editGeneration = 0, restoringEdit = false;
+  ['pointerdown', 'keydown', 'focusin', 'input'].forEach(function (type) {
+    document.addEventListener(type, function (event) {
+      if (!restoringEdit && !(event.target.closest && event.target.closest('.context-menu'))) editGeneration++;
+    }, true);
+  });
+  window.pudlClipboard = {
+    setTransport: function (transport) {
+      if (transport != null && (typeof transport.readText !== 'function' || typeof transport.writeText !== 'function')) {
+        throw new TypeError('A clipboard transport must provide readText and writeText.');
+      }
+      clipboardTransport = transport || null;
+      editGeneration++;
+    },
+    readText: function () {
+      var transport = clipboardTransport || navigator.clipboard;
+      return Promise.resolve().then(function () {
+        if (!transport || typeof transport.readText !== 'function') throw new Error('Clipboard reading is unavailable.');
+        return transport.readText();
+      }).then(function (text) {
+        if (typeof text !== 'string') throw new TypeError('The clipboard transport must return text.');
+        return text;
+      });
+    },
+    writeText: function (text) {
+      var transport = clipboardTransport || navigator.clipboard;
+      return Promise.resolve().then(function () {
+        if (!transport || typeof transport.writeText !== 'function') throw new Error('Clipboard writing is unavailable.');
+        return transport.writeText(String(text));
+      }).then(function () {});
+    }
+  };
+
+  function editError(target, operation, error) {
+    var event = new CustomEvent('pudl:edit-error', { bubbles: true, cancelable: true,
+      detail: { target: target, operation: operation, error: error } });
+    (target.isConnected ? target : document).dispatchEvent(event);
+    if (!event.defaultPrevented) {
+      if (window.pudlToast) window.pudlToast(error.message || String(error), { kind: 'danger' });
+      else if (window.console) console.error('pudl-menu:', error);
+    }
+  }
+
+  /* Snapshot before any menu takes focus. A pending read/write may not
+     edit a disconnected, changed or newly read-only target. */
+  function editSnapshot(target) {
+    var field = target.closest('input, textarea');
+    if (field) {
+      if (field.tagName === 'INPUT' && !/^(text|search|url|tel|password|email|number)$/.test(field.type)) return null;
+      var start = field.selectionStart, end = field.selectionEnd;
+      return { node: field, field: true, type: field.type, value: field.value, start: start, end: end,
+        direction: field.selectionDirection, protected: field.type === 'password',
+        text: start == null ? '' : field.value.slice(start, end) };
+    }
+    var root = target.isContentEditable ? target : null;
+    while (root && root.parentElement && root.parentElement.isContentEditable) root = root.parentElement;
+    var selection = window.getSelection();
+    var range = selection && selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    if (root && range && (!root.contains(range.startContainer) || !root.contains(range.endContainer))) range = null;
+    if (!root && (!range || range.collapsed)) return null;
+    return { node: root || target, field: false, editable: !!root, range: range,
+      startNode: range && range.startContainer, start: range && range.startOffset,
+      endNode: range && range.endContainer, end: range && range.endOffset,
+      value: root ? root.innerHTML : null, text: range ? range.toString() : '' };
+  }
+
+  function editLive(s, writing) {
+    var n = s.node;
+    if (!n.isConnected || n.ownerDocument !== document || n.closest('[inert]')) return false;
+    if (s.field) return !n.disabled && n.type === s.type && n.value === s.value && (!writing || (!n.readOnly && s.start != null));
+    if (s.editable && (n.innerHTML !== s.value || !n.isContentEditable || (writing && n.getAttribute('aria-readonly') === 'true'))) return false;
+    if (writing && !s.editable) return false;
+    return !!(s.range && s.startNode.isConnected && s.endNode.isConnected &&
+      s.range.startContainer === s.startNode && s.range.startOffset === s.start &&
+      s.range.endContainer === s.endNode && s.range.endOffset === s.end && s.range.toString() === s.text &&
+      (!s.editable || (n.contains(s.range.startContainer) && n.contains(s.range.endContainer))));
+  }
+
+  function restoreEdit(s) {
+    restoringEdit = true;
+    try {
+      s.node.focus({ preventScroll: true });
+      if (s.field && s.start != null) s.node.setSelectionRange(s.start, s.end, s.direction);
+      else if (s.range) {
+        var selection = window.getSelection();
+        selection.removeAllRanges(); selection.addRange(s.range);
+      }
+    } finally { restoringEdit = false; }
+  }
+
+  function ownsEdit(s, generation) {
+    if (generation !== editGeneration || !editLive(s, true)) return false;
+    var active = document.activeElement;
+    if (s.field) return active === s.node && s.node.selectionStart === s.start && s.node.selectionEnd === s.end;
+    if (active !== s.node && !(s.node.contains(active) && active.isContentEditable)) return false;
+    var selection = window.getSelection();
+    if (!selection || selection.rangeCount !== 1) return false;
+    var range = selection.getRangeAt(0);
+    return range.startContainer === s.startNode && range.startOffset === s.start &&
+      range.endContainer === s.endNode && range.endOffset === s.end;
+  }
+
+  function requireEdit(s, generation) {
+    if (!ownsEdit(s, generation)) throw new Error('The editing target or selection changed while the clipboard operation was pending.');
+  }
+
+  function replaceEdit(s, text, deleting, generation) {
+    requireEdit(s, generation);
+    restoreEdit(s);
+    requireEdit(s, generation);
+    /* This untrusted, cancellable preflight precedes mutation even where
+       execCommand omits beforeinput. A browser may also emit its own
+       beforeinput; application handlers keep receiving that native event. */
+    var inputType = deleting ? 'deleteContentBackward' : 'insertText';
+    var before = new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true,
+      inputType: inputType, data: deleting ? null : text });
+    if (!s.node.dispatchEvent(before)) return;
+    requireEdit(s, generation);
+    /* execCommand's editing actions are documented to preserve the
+       native undo buffer. No direct value/DOM fallback loses that history.
+       Clipboard commands themselves always use the transport above. */
+    var input = false;
+    function observed() { input = true; }
+    s.node.addEventListener('input', observed);
+    var changed;
+    try { changed = document.execCommand(deleting ? 'delete' : 'insertText', false, text); }
+    finally { s.node.removeEventListener('input', observed); }
+    if (!changed) throw new Error('This browser could not apply the edit with Undo support.');
+    if (!input) s.node.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true,
+      inputType: inputType, data: deleting ? null : text }));
+  }
+
+  function genericEditRows(target) {
+    var s = editSnapshot(target);
+    if (!s) return [];
+    var menuGeneration = editGeneration;
+    var selected = !!s.text && !s.protected && editLive(s, false);
+    var writable = editLive(s, true);
+    var readable = !s.protected && !!(clipboardTransport || (navigator.clipboard && navigator.clipboard.writeText));
+    var pasteable = !!(clipboardTransport || (navigator.clipboard && navigator.clipboard.readText));
+    function command(id, label, shortcut, glyph, enabled, action) {
+      var row = { id: id, label: label, shortcut: shortcut, bind: false, disabled: !enabled,
+        run: function () {
+          if (menuGeneration !== editGeneration) {
+            editError(s.node, id, new Error('The editing menu no longer owns its original target.'));
+            return Promise.resolve();
+          }
+          var generation = ++editGeneration;
+          return Promise.resolve().then(function () {
+            if (!editLive(s, id === 'cut' || id === 'paste')) throw new Error('The editing target is no longer available.');
+            if (id === 'cut' || id === 'paste') {
+              restoreEdit(s);
+              requireEdit(s, generation);
+            }
+            return action(generation);
+          }).catch(function (error) { editError(s.node, id, error); });
+        } };
+      if (s.field && s.start == null && id !== 'select-all') {
+        row.reason = 'This input type does not expose text selection positions. Use native editing shortcuts.';
+      }
+      if (id === 'copy') row.glyph = glyph;
+      else {
+        var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.5');
+        svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+        var path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', id === 'cut' ? 'M5.5 6.5L13 2M5.5 9.5L13 14M6 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM6 11.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z' :
+          id === 'paste' ? 'M6 3H3v11h10V3h-3M6 2h4v3H6ZM5.5 8h5M5.5 11h5' : 'M5 2H2v3M11 2h3v3M14 11v3h-3M5 14H2v-3M5 5h6v6H5Z');
+        svg.appendChild(path); row.icon = [svg];
+      }
+      return row;
+    }
+    function copy(generation) {
+      if (generation !== editGeneration || !editLive(s, false) || !selected) throw new Error('The selected text is no longer available.');
+      return window.pudlClipboard.writeText(s.text);
+    }
+    return [
+      command('cut', 'Cut', 'Mod+X', 'cut', selected && writable && readable, function (generation) {
+        return copy(generation).then(function () { replaceEdit(s, '', true, generation); });
+      }),
+      command('copy', 'Copy', 'Mod+C', 'copy', selected && readable, copy),
+      command('paste', 'Paste', 'Mod+V', 'paste', writable && pasteable, function (generation) {
+        requireEdit(s, generation);
+        return window.pudlClipboard.readText().then(function (text) { if (text) replaceEdit(s, text, false, generation); });
+      }),
+      command('select-all', 'Select All', 'Mod+A', 'select', s.node.isConnected && !s.node.disabled, function () {
+        if (!s.node.isConnected || s.node.disabled) return;
+        if (s.field) { s.node.focus({ preventScroll: true }); s.node.select(); }
+        else {
+          var selection = window.getSelection(), range = document.createRange();
+          if (s.editable) s.node.focus({ preventScroll: true });
+          range.selectNodeContents(s.editable ? s.node : document.body);
+          selection.removeAllRanges(); selection.addRange(range);
+        }
+      })
+    ];
   }
 
   var ctx = { panels: [], owner: null, marked: null, quiet: false };
@@ -602,9 +826,17 @@
       ctx.marked = null;
       var owner = ctx.owner;
       ctx.owner = null;
-      if (owner && owner.isConnected && (!document.activeElement || document.activeElement === document.body)) owner.focus({ preventScroll: true });
+      if (owner && owner.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+        restoringEdit = true;
+        try { owner.focus({ preventScroll: true }); }
+        finally { restoringEdit = false; }
+      }
     }
   }
+
+  document.addEventListener('beforetoggle', function (e) {
+    if (e.newState === 'closed' && ctx.owner && e.target.contains(ctx.owner)) closeContext(0);
+  }, true);
 
   function ctxRows(panel) {
     return Array.prototype.slice.call(panel.querySelectorAll(':scope > .menu-action'));
@@ -620,8 +852,11 @@
         return;
       }
       if (!c || typeof c.label !== 'string') return;
-      var r = document.createElement('button');
-      r.type = 'button';
+      var source = c.source && c.source.nodeType === 1 ? c.source : null;
+      var linked = source && source.tagName === 'A' && source.hasAttribute('href');
+      var r = document.createElement(linked ? 'a' : 'button');
+      if (linked) ['href','target','rel','download','hreflang','referrerpolicy'].forEach(function (name) { if (source.hasAttribute(name)) r.setAttribute(name, source.getAttribute(name)); });
+      else r.type = 'button';
       r.className = 'menu-action';
       r.setAttribute('role', 'menuitem');
       r.tabIndex = -1;
@@ -647,12 +882,25 @@
       main.className = 'menubar-words';
       main.textContent = c.label;
       words.appendChild(main);
-      var detail = c.disabled && c.reason ? c.reason : c.detail;
+      var reason = c.disabled && c.reason;
+      var tooltipReason = (c.reasons || panel.__reasons) === 'tooltip';
+      var detail = tooltipReason ? c.detail : reason || c.detail;
+      var descriptionId = panel.id + '-reason-' + panel.children.length;
       if (detail) {
         var d = document.createElement('span');
         d.className = 'menubar-detail';
         d.textContent = detail;
+        if (reason && !tooltipReason) d.id = descriptionId;
         words.appendChild(d);
+      }
+      if (reason) {
+        r.title = String(reason);
+        r.setAttribute('aria-describedby', descriptionId);
+        if (tooltipReason) {
+          var description = document.createElement('span');
+          description.id = descriptionId; description.className = 'visually-hidden';
+          description.textContent = reason; words.appendChild(description);
+        }
       }
       r.appendChild(words);
       /* A row's mark is the elements it gives as mark, cloned, after its
@@ -696,10 +944,12 @@
     if (!mark || mark.nodeType !== 1 || !ctx.panels.length || ctx.marked !== mark) return false;
     function update(panel, items) {
       var oldRows = ctxRows(panel), focus = document.activeElement, index = oldRows.indexOf(focus);
-      var fresh = document.createElement('div'); fresh.id = panel.id + '-refresh-' + (++ctxUid); fillContext(fresh, rowsFrom(items, ctx.owner));
+      var fresh = document.createElement('div'); fresh.id = panel.id + '-refresh-' + (++ctxUid);
+      fresh.__reasons = panel.__reasons; fillContext(fresh, rowsFrom(items, ctx.owner));
       var retained = new Set(), cursor = panel.firstChild;
       Array.from(fresh.children).forEach(function (made) {
         var model = made._row, prior = model && oldRows.find(function (r) { return !retained.has(r) && (model.id ? r._row.id === model.id : r._row.label === model.label); });
+        if (prior && prior.tagName !== made.tagName) prior = null;
         var row = prior || made;
         if (prior) {
           var id = prior.id, expanded = prior.getAttribute('aria-expanded'), controls = prior.getAttribute('aria-controls');
@@ -718,7 +968,7 @@
           var parentIndex = oldRows.indexOf(sub.__parentRow); closeContext(panel.__level + 1);
           if (ownedFocus) { var surviving = ctxRows(panel); if (surviving.length) surviving[Math.min(Math.max(parentIndex, 0), surviving.length - 1)].focus(); }
         }
-        else { sub.setAttribute('aria-label', sub.__parentRow._row.label); update(sub, sub.__parentRow._row.items); }
+        else { sub.setAttribute('aria-label', sub.__parentRow._row.label); sub.__reasons = sub.__parentRow._row.reasons || panel.__reasons; update(sub, sub.__parentRow._row.items); }
       }
       if (index >= 0 && retained.has(focus)) focus.focus({ preventScroll: true });
       if (index >= 0 && !retained.has(focus)) { var next = ctxRows(panel); if (next.length) next[Math.min(index, next.length - 1)].focus(); }
@@ -735,8 +985,12 @@
     panel.setAttribute('popover', 'manual');
     panel.setAttribute('role', 'menu');
     if (label) panel.setAttribute('aria-label', label);
+    panel.__reasons = parentRow ? parentRow._row.reasons || parentRow.closest('.context-menu').__reasons : ctx.reasons;
     fillContext(panel, rows);
-    (document.querySelector('dialog[open]:modal') || document.body).appendChild(panel);
+    /* Keep context actions within their owner's popup. Native light dismissal
+       then treats choosing an auxiliary action as an inside interaction. */
+    var popup = ctx.owner && ctx.owner.closest && ctx.owner.closest('[popover]:popover-open');
+    (popup || document.querySelector('dialog[open]:modal') || document.body).appendChild(panel);
     if (parentRow) {
       panel.setAttribute('data-menu-placement', 'beside');
       panel.setAttribute('data-menu-anchor', parentRow.id);
@@ -751,10 +1005,19 @@
     place(panel);
     panel.classList.remove('placing');
     ctx.panels.push(panel);
+    panel.addEventListener('toggle', function () {
+      /* Native dismissal can happen while focus is in another tab or on
+         the page. Retire the same logical menu when its popup closes. */
+      var level = ctx.panels.indexOf(panel);
+      if (level >= 0 && !isOpen(panel)) closeContext(level);
+    });
     panel.addEventListener('click', function (e) {
       var r = e.target.closest('.menu-action');
       if (!r || r.parentElement !== panel) return;
+      if (r.getAttribute('aria-disabled') === 'true') { e.preventDefault(); e.stopPropagation(); return; }
+      if (r.tagName === 'A' && (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) return;
       e.stopPropagation();
+      if (r.tagName === 'A') e.preventDefault();
       choose(panel, r);
     });
     /* The row under a pointer that moves takes focus. A menu that opens
@@ -778,8 +1041,11 @@
     var c = r._row;
     if (c.items && c.items.length) { openSub(panel, r); return; }
     if (c.disabled) return;
-    closeContext(0);
+    restoringEdit = true;
+    try { closeContext(0); }
+    finally { restoringEdit = false; }
     if (typeof c.run === 'function') c.run();
+    else if (c.source && typeof c.source.click === 'function') c.source.click();
   }
 
   function ctxKey(panel, e) {
@@ -815,10 +1081,13 @@
 
   function openAt(x, y, rows, opts) {
     opts = opts || {};
+    if (opts.toggle && opts.owner && ((ctx.panels.length && ctx.owner === opts.owner) || ctx.closedBy === opts.owner)) { ctx.closedBy = null; closeContext(0); return null; }
     closeContext(0);
     rows = rowsFrom(rows, opts.owner);
     if (!rows.some(function (r) { return r && r !== '-' && typeof r.label === 'string'; })) return null;
     ctx.owner = opts.owner || document.activeElement;
+    var policy = ctx.owner && ctx.owner.closest && ctx.owner.closest('[data-menu-reasons], [data-menubar-reasons]');
+    ctx.reasons = opts.reasons || (policy && (policy.getAttribute('data-menu-reasons') || policy.getAttribute('data-menubar-reasons'))) || 'inline';
     var point = { x: x, y: y };
     /* opts.edges, the top and bottom edges of an element the menu opens
        against, as anchorPoint gives them (0.81.1). */
@@ -836,10 +1105,11 @@
 
   /* Asks the page for rows, by pudl:contextmenu on the target. */
   function ask(target, x, y, keyboard) {
-    var asked = { rows: [], mark: null };
+    var asked = { rows: [], mark: null }, editsHandled = false;
     var detail = {
       x: x, y: y, keyboard: keyboard, target: target,
       add: function (r) { asked.rows = asked.rows.concat(Array.isArray(r) ? r : [r]); },
+      handlesEdit: function () { editsHandled = true; },
       mark: function (el) { asked.mark = el && el.nodeType === 1 ? el : null; },
       /* How many rows have been given so far, so a handler further out,
          such as PUDL's own for a dock tab, gives way to one nearer the
@@ -852,7 +1122,14 @@
     };
     /* Cancelable, so a page can say that nothing further out should
        answer, as it would for an event of its own (0.79.0). */
-    target.dispatchEvent(new CustomEvent('pudl:contextmenu', { bubbles: true, cancelable: true, detail: detail }));
+    var uncanceled = target.dispatchEvent(new CustomEvent('pudl:contextmenu', { bubbles: true, cancelable: true, detail: detail }));
+    if (uncanceled && !editsHandled) {
+      var edits = genericEditRows(target);
+      if (edits.length) {
+        if (asked.rows.length && asked.rows[asked.rows.length - 1] !== '-') asked.rows.push('-');
+        asked.rows = asked.rows.concat(edits);
+      }
+    }
     return asked;
   }
 
@@ -886,16 +1163,13 @@
       return;
     }
     if (e.defaultPrevented || !e.target || !e.target.closest) return;
-    if (e.target.closest('.context-menu')) { e.preventDefault(); return; }
-    /* Shift with a right-click always gives the browser's own menu, with
-       its spelling suggestions and its copy, paste and inspect, the thing
-       readers miss most where a page replaces it. */
-    if (e.shiftKey) return;
+    var sourceRow = e.target.closest('.context-menu .menu-action');
+    if (e.target.closest('.context-menu') && !(sourceRow && sourceRow._row && sourceRow._row.source)) { e.preventDefault(); return; }
     var asked = ask(e.target, e.clientX, e.clientY, false);
     if (!asked.rows.length) return;
     e.preventDefault();
     var at = asked.anchor ? anchorPoint(asked.anchor) : { x: e.clientX, y: e.clientY };
-    openAt(at.x, at.y, asked.rows, { edges: at, owner: document.activeElement && document.activeElement !== document.body ? document.activeElement : e.target, 'for': asked.mark });
+    openAt(at.x, at.y, asked.rows, { edges: at, owner: sourceRow && asked.mark ? asked.mark : document.activeElement && document.activeElement !== document.body ? document.activeElement : e.target, 'for': asked.mark });
   });
 
   document.addEventListener('keydown', function (e) {
@@ -903,14 +1177,15 @@
     if (!summon) { ctx.quiet = false; return; }
     if (e.defaultPrevented) return;
     var target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body;
-    if (target.closest && target.closest('.context-menu')) { e.preventDefault(); return; }
+    var sourceRow = target.closest && target.closest('.context-menu .menu-action');
+    if (target.closest && target.closest('.context-menu') && !(sourceRow && sourceRow._row && sourceRow._row.source)) { e.preventDefault(); return; }
     var at = keyboardPoint(target);
     var asked = ask(target, at.x, at.y, true);
     ctx.quiet = true;
     if (!asked.rows.length) return;
     e.preventDefault();
     if (asked.anchor) at = anchorPoint(asked.anchor);
-    openAt(at.x, at.y, asked.rows, { edges: at, owner: target, 'for': asked.mark });
+    openAt(at.x, at.y, asked.rows, { edges: at, owner: sourceRow && asked.mark ? asked.mark : target, 'for': asked.mark });
   });
 
   document.addEventListener('pointerdown', function (e) {
@@ -930,20 +1205,24 @@
      a tree or a table, opens the row's context menu: pressing it fires
      pudl:contextmenu on the row, so the page gives the same rows it gives
      a right-click, and the menu opens against the button with the row
-     marked. It shows only on the row under the pointer, the selected or
-     current row, a row with focus in it and a row whose menu is open;
-     elsewhere it keeps its place empty, so nothing shifts. The keyboard
-     reaches the same menu with Shift+F10 or the Menu key on the row, so
-     the button is for the pointer: it is no stop in the Tab order and is
-     hidden from assistive technology. Left empty it shows the more
-     glyph. A row is the nearest element holding the button as a child, or
-     a table row holding it in a cell. */
+     marked. The button stays visible and participates in ordinary Tab
+     navigation. Empty buttons receive an Actions label unless the author
+     supplies a name. A row is the nearest element holding the button as
+     a child, or a table row holding it in a cell. */
+  /* Each ancestor's own children are looked at, not searched for with a
+     selector (0.108.0): a selector for a child is answered by searching
+     everything beneath, and this runs whenever the pointer crosses into an
+     element, from that element up to the body. */
+  function holdsButton(n) {
+    for (var c = n.firstElementChild; c; c = c.nextElementSibling) if (c.hasAttribute('data-row-actions')) return true;
+    return false;
+  }
   function rowOf(el) {
     for (var n = el; n && n !== document.body; n = n.parentElement) {
       /* A cell holding the button belongs to its table row (0.81.1). */
       if (n.tagName === 'TD' || n.tagName === 'TH') continue;
-      if (n.querySelector(':scope > [data-row-actions]')) return n;
-      if (n.tagName === 'TR' && n.querySelector(':scope > :is(td, th) > [data-row-actions]')) return n;
+      if (holdsButton(n)) return n;
+      if (n.tagName === 'TR') for (var cell = n.firstElementChild; cell; cell = cell.nextElementSibling) if ((cell.tagName === 'TD' || cell.tagName === 'TH') && holdsButton(cell)) return n;
     }
     return null;
   }
@@ -952,8 +1231,14 @@
     (root || document).querySelectorAll('[data-row-actions]').forEach(function (b) {
       if (b.__pudlRowActions) return;
       b.__pudlRowActions = true;
-      b.setAttribute('tabindex', '-1');
-      b.setAttribute('aria-hidden', 'true');
+      b.removeAttribute('tabindex');
+      b.removeAttribute('aria-hidden');
+      var labelled = (b.getAttribute('aria-labelledby') || '').trim().split(/\s+/).some(function (id) {
+        return id && b.ownerDocument.getElementById(id);
+      });
+      /* Keep unresolved references: a later target takes precedence over
+         this fallback through the browser's normal naming rules. */
+      if (!labelled && !(b.getAttribute('aria-label') || '').trim() && !(b.getAttribute('title') || '').trim() && !b.textContent.trim()) b.setAttribute('aria-label', 'Actions');
       if (b.tagName === 'BUTTON' && !b.hasAttribute('type')) b.type = 'button';
     });
   }
@@ -962,7 +1247,7 @@
       var added = records[i].addedNodes;
       for (var k = 0; k < added.length; k++) {
         var n = added[k];
-        if (n.nodeType === 1 && (n.hasAttribute('data-row-actions') || (n.firstElementChild && n.querySelector('[data-row-actions]')))) { readyButtons(n.parentNode || n); return; }
+        if (n.nodeType === 1 && (n.hasAttribute('data-row-actions') || (n.firstElementChild && n.querySelector('[data-row-actions]')))) { readyButtons(n.parentNode || n); }
       }
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
@@ -1000,7 +1285,7 @@
      closes it, as a menu button does: the press's pointerdown has already
      closed the menu, and says which control had opened it. */
   document.addEventListener('pointerdown', function (e) {
-    if (!(e.target.closest && e.target.closest('[data-row-actions]'))) ctx.closedBy = null;
+    if (!(e.target.closest && e.target.closest('[data-row-actions], [data-menu-toggle]'))) ctx.closedBy = null;
   });
   document.addEventListener('click', function (e) {
     var btn = e.target.closest && e.target.closest('[data-row-actions]');
@@ -1069,7 +1354,7 @@
     var chosen = t.closest('.menu-panel a.md-item, .menu-panel .menu-action');
     if (!chosen) return;
     var panel = chosen.closest('.menu-panel');
-    if (panel && isOpen(panel)) panel.hidePopover();
+    if (panel && !panel.hasAttribute('data-start') && isOpen(panel)) panel.hidePopover();
   });
 
   /* A filter menu: a panel marked

@@ -32,6 +32,14 @@
    to the host's titles through menus().into, and may not use a title the
    host has; what breaks a rule is left out, with a warning naming it.
 
+   data-menubar-launcher names the panel opened directly by the site's
+   identity title and hamburger. Native popover invocation supplies the
+   pointer toggle. pudl:menubar-launcher is a cancelable request for other
+   activation paths, with { target, invoker, toggle, focus }; a host that
+   also presents a persistent pane handles it and prevents the default.
+   launcherButton() returns the retained identity control; passing
+   { visible: true } returns the collapsed bar's control when necessary.
+
    A host may give the bar a pins group, for the few things its readers go
    to most, as a second hidden list. It stands between the host menu and
    the front menu, so it stays put as the front changes:
@@ -61,6 +69,13 @@
    Mod+S, meaning Ctrl, or Command on a Mac. */
 (function () {
   'use strict';
+  /* Queued frames and resize deliveries report to pudl-settle.js when the
+     page loaded it first, so pudlSettled() knows when this script has
+     finished (docs/SETTLED.md). Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var requestAnimationFrame = pudlBusy ? pudlBusy.frame : function (fn) { return window.requestAnimationFrame(fn); };
+  var ResizeObserver = function (fn) { return pudlBusy ? pudlBusy.ResizeObserver(fn) : new window.ResizeObserver(fn); };
+  var later = pudlBusy ? pudlBusy.timeout : function (fn, ms) { return window.setTimeout(fn, ms); };
 
   var MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || '');
   /* Keys a page cannot have, or that every field needs: the browser's
@@ -76,7 +91,48 @@
   function titleChord(letter) { return (MAC ? 'Ctrl+Alt+' : 'Alt+') + letter.toUpperCase(); }
   var titleLetters = {};   // letter -> the title's label, for the bar as built
 
-  var bar, source, pinsSource, built, panel, sub, frontSrc = null, menus = [], openTitle = null, returnTo = null;
+  var bar, source, pinsSource, built, panel, sub, submenus = [], frontSrc = null, menus = [], openTitle = null, returnTo = null;
+  var launcherControl = null, launcherActionsSource = null;
+  function isLauncher(title) { return !!(bar && bar.hasAttribute('data-menubar-launcher') && title && title._menu && title._menu.menu && title._menu.menu.kind === 'host' && title._menu.title.id === 'site'); }
+  function syncLauncherControl(control, target) {
+    if (!control || !target) return;
+    if (control === launcherControl && ribbonActive()) {
+      control.removeAttribute('popovertarget'); control.removeAttribute('aria-haspopup'); control.removeAttribute('aria-expanded');
+      return;
+    }
+    control.setAttribute('aria-controls', target.id);
+    var popup = target.hasAttribute('popover');
+    if (popup) { control.setAttribute('popovertarget', target.id); control.setAttribute('aria-haspopup', 'dialog'); }
+    else { control.removeAttribute('popovertarget'); control.removeAttribute('aria-haspopup'); }
+    var presentation = target.getAttribute('data-launcher-presentation');
+    control.setAttribute('aria-expanded', String(presentation ? presentation === 'popup' || presentation === 'pane' : popup && target.matches(':popover-open')));
+  }
+  function requestLauncher(title, toggle, focus, invoker, nativeEvent) {
+    if (!isLauncher(title)) return false;
+    closeAll(false);
+    var target = document.getElementById(bar.getAttribute('data-menubar-launcher'));
+    var event = new CustomEvent('pudl:menubar-launcher', { bubbles: true, cancelable: true, detail: { target: target, invoker: invoker || title, toggle: toggle, focus: focus } });
+    var allowed = bar.dispatchEvent(event);
+    if (!allowed && nativeEvent) nativeEvent.preventDefault();
+    if (allowed && !nativeEvent && target && target.hasAttribute('popover')) {
+      if (toggle || !target.matches(':popover-open')) target.togglePopover();
+    }
+    var glyph = title.previousElementSibling;
+    if (!ribbonActive() && glyph && glyph.classList.contains('menubar-glyph')) glyph.setAttribute('aria-expanded', title.getAttribute('aria-expanded') || 'false');
+    return true;
+  }
+  function launcherItems() {
+    var list = launcherActionsSource && launcherActionsSource.parentElement === bar && bar.querySelector(':scope > ul[data-menubar-launcher-actions]') === launcherActionsSource ? launcherActionsSource : null;
+    function tag(items, disabled, path) { items.forEach(function (c, i) { if (!c || typeof c !== 'object') return; c.launcherSource = list; c.launcherPath = (path || []).concat(i); c.disabled = !!(disabled || c.disabled); if (c.items) tag(c.items, c.disabled, c.launcherPath); }); return items; }
+    var opener = { id: 'pudl-launcher-opener', label: text('launcher', 'Launcher'), glyph: 'app', launcherOpener: true, bind: false };
+    var shortcut = bar.getAttribute('data-menubar-launcher-shortcut');
+    if (shortcut && shortcut.trim()) {
+      var parts = shortcut.split('+').map(function (part) { return part.trim(); }), key = parts.pop();
+      var validKey = /^[A-Za-z0-9]$/.test(key) || /^(F([1-9]|1[0-9]|2[0-4])|Escape|Enter|Space|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(key);
+      if (validKey && parts.every(function (part) { return /^(Mod|Ctrl|Control|Cmd|Command|Alt|Option|Shift)$/i.test(part); })) opener.shortcut = combo(shortcut);
+    }
+    return [opener].concat(list ? tag(readList(list)) : []);
+  }
   var menuScope = null;
   var STANDARD = ['site', 'go', 'applets', 'view', 'window', 'help'];
   var SHARED = ['go', 'view', 'help'];
@@ -84,6 +140,20 @@
     if (explicit) return String(explicit);
     var id = String(label).toLowerCase();
     return STANDARD.concat(['file', 'edit']).indexOf(id) >= 0 ? id : '';
+  }
+  function menuDestinationId(id) {
+    return 'pudl-menu-' + String(id).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');
+  }
+  function pinnableSiteTitle(t) { return !!t.id && !(t.id === 'site' && bar.hasAttribute('data-menubar-launcher')); }
+  var siteDestinationSignature = null;
+  function syncSiteDestinations() {
+    var host = menus.find(function (m) { return m.kind === 'host'; });
+    var signature = JSON.stringify(host ? host.titles.filter(pinnableSiteTitle).map(function (t) { return [t.id, t.label, t.glyph]; }) : []);
+    var api = window.pudlWindows;
+    if (api && typeof api.refreshTaskbarDestinations === 'function' && signature !== siteDestinationSignature) {
+      api.refreshTaskbarDestinations({provider:'pudl-site-menus'});
+      siteDestinationSignature = signature;
+    }
   }
 
   var collapsed = false, level = 0, needed = 0, uid = 0, warned = {};
@@ -133,6 +203,9 @@
         if (on === 'true' || on === 'false') { item.checked = on === 'true'; if (radio && cmd.hasAttribute('aria-checked')) item.radio = radio; }
         if (cmd.disabled || cmd.getAttribute('aria-disabled') === 'true') item.disabled = true;
         if (cmd.hasAttribute('data-shortcut')) item.shortcut = cmd.getAttribute('data-shortcut');
+        if (cmd.getAttribute('data-shortcut-bind') === 'false') item.bind = false;
+        var policy = cmd.closest('[data-menu-reasons], [data-menubar-reasons]');
+        if (policy) item.reasons = policy.getAttribute('data-menu-reasons') || policy.getAttribute('data-menubar-reasons');
         /* More of a markup row (pudl-host-row-extras.md): dangerous, a
            glyph, a second line, and why it is disabled. */
         if (cmd.hasAttribute('data-menu-danger')) item.danger = true;
@@ -194,7 +267,7 @@
 
   /* What is in front, and the scope a front menu is found in. */
   function frontScope() {
-    if (window.pudlWindows && document.querySelector('[data-win-layer]')) {
+    if (window.pudlWindows && typeof window.pudlWindows.state === 'function' && document.querySelector('[data-win-layer]')) {
       var st = window.pudlWindows.state();
       var k = st.top;
       if (k && !st.min[k]) {
@@ -237,8 +310,8 @@
     if (src.kind === 'applet') {
       var m = src.applet.menus ? src.applet.menus() : null;
       if (m && Array.isArray(m.titles) && m.titles.length) {
-        titles = m.titles.map(function (t) { return { id: menuId(t.label, t.id), label: String(t.label || ''), items: normal(t.items || []), mnemonic: t.mnemonic ? String(t.mnemonic) : undefined, glyph: t.glyph ? String(t.glyph) : null }; });
-        if (m.into) Object.keys(m.into).forEach(function (k) { into[k] = normal(m.into[k] || []); });
+        titles = m.titles.map(function (t) { return { id: menuId(t.label, t.id), label: String(t.label || ''), items: normal(t.items || [], t.reasons || m.reasons), mnemonic: t.mnemonic ? String(t.mnemonic) : undefined, glyph: t.glyph ? String(t.glyph) : null }; });
+        if (m.into) Object.keys(m.into).forEach(function (k) { into[k] = normal(m.into[k] || [], m.reasons); });
         name = titles[0].label;
       } else {
         name = src.scope.key ? titleOfScope(src.scope) : (src.applet.root.getAttribute('aria-label') || src.applet.name);
@@ -277,7 +350,7 @@
     }).filter(Boolean);
   }
 
-  function normal(list) {
+  function normal(list, reasons) {
     return list.map(function (c) {
       if (c === '-') return '-';
       if (c && c.heading) return { heading: String(c.heading) };
@@ -292,10 +365,11 @@
       if (c.glyph) item.glyph = String(c.glyph);
       if (c.detail) item.detail = String(c.detail);
       if (c.reason) item.reason = String(c.reason);
+      item.reasons = c.reasons || reasons;
       /* How the command shows in the bar unfolded into a ribbon (0.79.0):
          its glyph alone, or not at all. */
       if (c.glyphOnly) item.glyphOnly = true;
-      if (c.items) item.items = normal(c.items);
+      if (c.items) item.items = normal(c.items, item.reasons);
       if (!item.run && !item.items) return null;
       return item;
     }).filter(Boolean);
@@ -307,7 +381,7 @@
     var win = key ? src.scope.scope : null;
     var page = win && win.querySelector('.win-head a[data-win-action="page"]');
     if (page) items.push({ label: text('page', 'Open as a page'), run: function () { page.click(); } });
-    if (win && window.pudlWindows && window.pudlWindows.shareURL) {
+    if (win && window.pudlWindows && typeof window.pudlWindows.shareURL === 'function' && typeof window.pudlWindows.copyLink === 'function') {
       if (window.pudlWindows.shareURL(key)) items.push({ label: text('copy-link', 'Copy link to this content'), run: function () {
         window.pudlWindows.copyLink(key);
       } });
@@ -318,7 +392,7 @@
       } });
     }
     if (src.nav && src.nav.hasAttribute('data-page-print')) items.push({ label: text('print', 'Print'), run: function () { window.print(); } });
-    var close = key && window.pudlWindows.menuCommands(key).find(function (c) { return c.id === 'close'; });
+    var close = key && window.pudlWindows && typeof window.pudlWindows.menuCommands === 'function' && window.pudlWindows.menuCommands(key).find(function (c) { return c.id === 'close'; });
     if (close) {
       if (items.length) items.push('-');
       items.push({ label: text('close', 'Close window'), run: close.run });
@@ -351,6 +425,37 @@
     return sameSource(frontSrc, findFront()) && (!menuScope || (menuScope.key === f.key && menuScope.scope === f.scope));
   }
 
+  function applicationComposition() { return bar.getAttribute('data-menubar-composition') === 'application'; }
+
+  /* Display entries retain their semantic menu and command owners. */
+  function layoutGroups(all) {
+    var host = all.find(function (m) { return m.kind === 'host'; });
+    var front = all.find(function (m) { return m.kind === 'front'; });
+    return all.filter(function (m) { return !applicationComposition() || m !== front; }).map(function (m) {
+      var entries = m.titles.map(function (t) { return { menu: m, title: t }; });
+      var kind = m.kind;
+      if (applicationComposition() && m === host) {
+        kind = 'application';
+        if (front) entries = entries.concat(front.titles.filter(function (t) { return t !== front.identity; }).map(function (t) { return { menu: front, title: t }; }));
+        function rank(e) {
+          var id = e.title.id;
+          return id === 'site' ? 0 : id === 'file' ? 1 : id === 'edit' ? 2 : id === 'view' ? 3 : id === 'window' ? 5 : id === 'help' ? 6 : 4;
+        }
+        entries.sort(function (a, b) { return rank(a) - rank(b); });
+      }
+      return { kind: kind, name: m.name, entries: entries, source: m };
+    });
+  }
+
+  function displayItems(m, t, all) {
+    if (applicationComposition() && m.kind === 'host' && t.id === 'site') {
+      var front = all.find(function (entry) { return entry.kind === 'front'; });
+      var identity = front && front.identity;
+      if (identity && identity.items.length) return identity.items.concat(t.items.length ? ['-'] : [], t.items);
+    }
+    return t.items;
+  }
+
   function assemble() {
     var host = hostMenu();
     var front = frontMenu(frontSrc);
@@ -377,6 +482,7 @@
         return true;
       });
       var identity = front.titles.shift();
+      front.identity = identity;
       front.titles.sort(function (a, b) {
         function rank(t) { return t.id === 'file' ? 0 : t.id === 'edit' ? 1 : 2; }
         return rank(a) - rank(b);
@@ -392,7 +498,7 @@
           }
           return true;
         });
-        if (add.length) target.items = target.items.concat(target.items.length ? ['-', { heading: front.name }] : [{ heading: front.name }], add);
+        if (add.length) target.items = target.items.concat(target.items.length ? ['-'] : [], applicationComposition() ? [] : [{ heading: front.name }], add);
       });
     }
     var all = [host].concat(residentMenus(), [pinsMenu(), front]).filter(Boolean);
@@ -404,11 +510,15 @@
        their chords; then each panel's rows, and its shortcuts. */
     titleLetters = {};
     var taken = {};
-    all.forEach(function (m) { m.titles.forEach(function (t) { t.letter = letterFor(t, taken, m.name + ': the title'); if (t.letter) titleLetters[t.letter] = t.label; }); });
+    layoutGroups(all).forEach(function (g) { g.entries.forEach(function (e) { var t = e.title; t.letter = letterFor(t, taken, g.name + ': the title'); if (t.letter) titleLetters[t.letter] = t.label; }); });
+    layoutGroups(all).forEach(function (g) { g.entries.forEach(function (e) { var items = displayItems(e.menu, e.title, all); check(items, e.menu.name); letters(items, e.menu.name + ': ' + e.title.label); }); });
     bound = [];
     all.forEach(function (m) {
       var keys = {};
-      m.titles.forEach(function (t) { check(t.items, m.name); letters(t.items, m.name + ': ' + t.label); listKeys(t.items, m, t, keys); });
+      m.titles.forEach(function (t) {
+        var shown = applicationComposition() && m.kind === 'front' && t === m.identity ? host.titles[0] : t;
+        listKeys(t.items, m, shown, keys);
+      });
     });
     return all;
   }
@@ -457,7 +567,7 @@
   function listKeys(items, m, t, keys) {
     items.forEach(function (c) {
       if (!c || c === '-' || c.heading) return;
-      if (c.shortcut) {
+      if (c.shortcut && c.bind !== false) {
         if (keys[c.shortcut]) warn(m.name + ': ' + shown(c.shortcut) + ' is bound to both "' + keys[c.shortcut] + '" and "' + c.label + '"; the first wins');
         else keys[c.shortcut] = c.label;
         bound.push({ key: c.shortcut, shown: shown(c.shortcut), label: c.label, title: t.label, source: m.kind, disabled: !!c.disabled });
@@ -468,7 +578,7 @@
 
   function windowItems() {
     var api = window.pudlWindows;
-    if (!api || !api.menuCommands) return [];
+    if (!api || typeof api.state !== 'function' || typeof api.menuCommands !== 'function') return [];
     var st = api.state(), result = [];
     var active = st.top && !st.min[st.top] ? st.top : null;
     if (active) {
@@ -480,11 +590,13 @@
       return { key: key, node: node };
     }).filter(function (w) { return w.node; });
     if (!windows.length) return [];
-    result.push({ label: text('minimize-all', 'Minimize all'), run: function () { api.minimizeAll(); } },
-      { label: text('restore-all', 'Restore all'), run: function () { api.restoreAll(); } },
-      { label: text('close-all', 'Close all windows'), danger: true, run: function () {
+    if (typeof api.minimizeAll === 'function') result.push({ label: text('minimize-all', 'Minimize all'), run: function () { api.minimizeAll(); } });
+    if (typeof api.restoreAll === 'function') result.push({ label: text('restore-all', 'Restore all'), run: function () { api.restoreAll(); } });
+    if (typeof api.close === 'function') result.push({ label: text('close-all', 'Close all windows'), danger: true, run: function () {
         windows.forEach(function (w) { if (w.node.isConnected && document.querySelector('.win[data-win="' + CSS.escape(w.key) + '"]') === w.node) api.close(w.key); });
-      } }, '-', { heading: text('open-windows', 'Open windows') });
+      } });
+    if (typeof api.raise !== 'function') return result;
+    result.push('-', { heading: text('open-windows', 'Open windows') });
     windows.forEach(function (w, i) {
       var title = w.node.querySelector('.win-title');
       var detail = (w.node.getAttribute('data-win-detail') || '').trim();
@@ -495,7 +607,7 @@
       /* The window's picture, as its taskbar button shows it (0.96.3). A
          window with no picture, or whose picture failed, keeps the row as
          it was. */
-      var src = api.iconOf ? api.iconOf(w.key) : '';
+      var src = typeof api.iconOf === 'function' ? api.iconOf(w.key) : '';
       if (src) {
         var img = document.createElement('img');
         img.src = src; img.alt = ''; img.className = 'win-item-icon';
@@ -516,8 +628,8 @@
       seen[c.label] = true;
       if (c.shortcut) {
         var k = combo(c.shortcut);
-        if (!k || RESERVED.indexOf(k) >= 0 || (!desktop() && BROWSER_KEYS.indexOf(k) >= 0)) { warn(who + ': ' + c.shortcut + ' on "' + c.label + '" is a key a page may not take, and the command keeps no shortcut'); delete c.shortcut; }
-        else if (desktop() && /^(Ctrl\+)?Alt\+[A-Z0-9]$/.test(k) && k === titleChord(k.slice(-1)) && titleLetters[k.slice(-1).toLowerCase()]) {
+        if (!k || (c.bind !== false && (RESERVED.indexOf(k) >= 0 || (!desktop() && BROWSER_KEYS.indexOf(k) >= 0)))) { warn(who + ': ' + c.shortcut + ' on "' + c.label + '" is a key a page may not take, and the command keeps no shortcut'); delete c.shortcut; }
+        else if (c.bind !== false && desktop() && /^(Ctrl\+)?Alt\+[A-Z0-9]$/.test(k) && k === titleChord(k.slice(-1)) && titleLetters[k.slice(-1).toLowerCase()]) {
           warn(who + ': ' + c.shortcut + ' on "' + c.label + '" is the letter that opens the title "' + titleLetters[k.slice(-1).toLowerCase()] + '", and the command keeps no shortcut'); delete c.shortcut;
         }
         else c.shortcut = k;
@@ -628,9 +740,22 @@
 
   function titleButton(t, m) {
     var b = el('button', 'menubar-title', { type: 'button', role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': 'false', tabindex: '-1', id: 'menubar-t' + (++uid) });
+    if (m.kind === 'host' && t.id === 'site' && bar.hasAttribute('data-menubar-launcher')) {
+      if (launcherControl) { b = launcherControl; b.replaceChildren(); }
+      else launcherControl = b;
+      var launcher = document.getElementById(bar.getAttribute('data-menubar-launcher'));
+      b.setAttribute('aria-controls', bar.getAttribute('data-menubar-launcher'));
+      if (launcher && launcher.getAttribute('role') === 'region') b.removeAttribute('aria-haspopup');
+      else b.setAttribute('aria-haspopup', 'dialog');
+      if (launcher && launcher.hasAttribute('popover')) b.setAttribute('popovertarget', launcher.id);
+      else b.removeAttribute('popovertarget');
+    }
     b.setAttribute('title', t.label);
     b.setAttribute('data-tooltip', t.label);
     if (t.id) b.setAttribute('data-menu-id', t.id);
+    if (m.kind === 'host' && pinnableSiteTitle(t)) {
+      b.setAttribute('data-win-pin-target', menuDestinationId(t.id)); b.setAttribute('data-win-destination-provider', 'pudl-site-menus');
+    } else { b.removeAttribute('data-win-pin-target'); b.removeAttribute('data-win-destination-provider'); }
     if (t.content) t.content.forEach(function (n) {
       var c = n.cloneNode(true);
       /* Words of its own are wrapped, so they can give way to its glyph. */
@@ -709,11 +834,11 @@
      take the menus just assembled. */
   function rebind() {
     var groups = built.querySelectorAll(':scope > .menubar-menu:not(.menubar-one)');
-    menus.forEach(function (m, i) {
-      var g = groups[i];
+    layoutGroups(menus).forEach(function (group, i) {
+      var g = groups[i], m = group.source;
       if (!g) return;
       var buttons = g.querySelectorAll(':scope > .menubar-title:not(.menubar-pins-more)');
-      m.titles.forEach(function (t, j) { if (buttons[j]) buttons[j]._menu = { menu: m, title: t }; });
+      group.entries.forEach(function (e, j) { if (buttons[j]) buttons[j]._menu = { menu: e.menu, title: e.title }; });
       var more = g.querySelector(':scope > .menubar-pins-more');
       if (more && m.pins) more._menu = { menu: m, title: { id: 'pins-items', label: text('items', 'Items'), items: m.pins.map(pinRow) } };
     });
@@ -724,6 +849,7 @@
      or its label. */
   function sameItem(a, b) {
     if (!a || !b) return false;
+    if (a.launcherSource || b.launcherSource) return a.launcherSource === b.launcherSource && (a.el || b.el ? a.el === b.el : a.label === b.label);
     if (a.owner || b.owner) return !!(a.owner && b.owner) && sameSource(a.owner, b.owner) && JSON.stringify(a.commandPath) === JSON.stringify(b.commandPath);
     if (a.id || b.id) return a.id === b.id;
     return a.label === b.label;
@@ -793,7 +919,7 @@
      (pudl-menu.js, __pudlKeepScroll). */
   function reconcile(host, list, skip) {
     var kids = Array.prototype.slice.call(host.children);
-    var lead = kids.slice(0, skip || 0), old = kids.slice(skip || 0).filter(function (n) { return n !== sub; });
+    var lead = kids.slice(0, skip || 0), old = kids.slice(skip || 0).filter(function (n) { return !n.classList.contains('menubar-sub'); });
     var used = new Set(), wanted = [], made = false;
     list.forEach(function (c) {
       var n = null;
@@ -842,7 +968,7 @@
       return pins ? pins.pins.map(pinRow) : [];
     }
     var fresh = findTitle(info.menu.kind, info.title.label);
-    return fresh ? fresh.items : info.title.items;
+    return displayItems(info.menu, fresh || info.title, menus);
   }
 
   /* The open panel brought to the commands now, under title, the same
@@ -860,6 +986,7 @@
       titles().forEach(function (t) { t.tabIndex = t === title ? 0 : -1; });
     }
     var info = title._menu;
+    if (title._siteTearoff) { panel.removeAttribute('aria-labelledby'); panel.setAttribute('aria-label', info.title.label); }
     if (pinsSource && (info.all || (info.menu.kind === 'pins' && info.title.id === 'pins'))) {
       pinsSource.dispatchEvent(new CustomEvent('pudl:pins-menu', { bubbles: true }));
     }
@@ -887,19 +1014,21 @@
     reconcile(panel, list, path.length ? 2 : 0);
     /* The submenu beside the panel stays open while its row is there and
        enabled, its rows brought to its command's items now. */
-    if (subOpen) {
-      if (subFrom && panel.contains(subFrom) && enabledRow(subFrom) && subFrom._item && subFrom._item.items) {
-        reconcile(sub, subFrom._item.items, 0);
-        sub.setAttribute('aria-label', subFrom._item.label);
-        placeSub();
-      } else closeSub();
-    }
+    submenus.slice().forEach(function (popup) {
+      if (submenus.indexOf(popup) < 0 || !popup.parentElement) return;
+      var from = popup._from;
+      if (from && panel.contains(from) && enabledRow(from) && from._item && from._item.items) {
+        reconcile(popup, from._item.items, 0);
+        popup.setAttribute('aria-label', from._item.label);
+      } else closeSub(popup.parentElement);
+    });
+    placeSub();
     if (window.pudlMenu && window.pudlMenu.place) window.pudlMenu.place(panel);
     var now = document.activeElement;
     if (!hadFocus || (now && now !== document.body && !panel.contains(now) && !built.contains(now))) return;
     if (panel.contains(now) && enabledRow(now)) return;
     var target = null;
-    if (inSub && sub.matches(':popover-open')) target = firstEnabled(sub);
+    if (inSub && sub && sub.matches(':popover-open')) target = firstEnabled(sub);
     else if (inSub) target = enabledRow(subFrom) && panel.contains(subFrom) ? subFrom : null;
     else if (cut) target = items(panel).filter(function (r) { return r._item && sameItem(r._item, cut) && enabledRow(r); })[0] || null;
     target = target || firstEnabled(panel) || (title.isConnected && !title.disabled ? title : null);
@@ -926,6 +1055,12 @@
     var panelFocus = panel && panel.contains(document.activeElement);
     function survivingTitle() {
       if (!previous) return null;
+      if (openTitle && openTitle._siteTearoff) {
+        var host = menus.find(function (m) { return m.kind === 'host'; });
+        var fresh = host && host.titles.find(function (t) { return t.id === previous.title.id && pinnableSiteTitle(t); });
+        if (!openTitle.isConnected || !fresh) return null;
+        openTitle._menu = {menu:host,title:fresh}; return openTitle;
+      }
       return titles().find(function (t) {
         var m = t._menu;
         if (previous.all) return m.all;
@@ -946,12 +1081,13 @@
     frontSrc = findFront();
     menuScope = frontScope();
     menus = assemble();
+    syncSiteDestinations();
     /* A bar whose menus, titles and pins read as they did is not built
        again (0.69.3): its title buttons take the new menus, whose rows are
        read afresh as each opens, and nothing is laid out. Bringing another
        window to the front often leaves the bar as it was, and building
        and measuring it again each time cost startup the most. */
-    var sig = menus.map(function (m) {
+    var sig = String(applicationComposition()) + ';' + menus.map(function (m) {
       return [m.kind, m.name, m.titles.map(function (t) { return (t.id || '') + ':' + t.label + ':' + (t.letter || '') + ':' + (t.content ? t.content.length : '') + ':' + (t.glyph || ''); }).join(','),
         (m.pins || []).map(function (p) { return p.label + '@' + p.href; }).join(',')].join('|');
     }).join(';');
@@ -975,17 +1111,19 @@
     built.textContent = '';
 
     /* The full bar: each menu a raised group, its glyph first. */
-    menus.forEach(function (m) {
-      var g = el('div', 'menubar-menu' + (m.kind === 'front' ? ' menubar-front' : m.kind === 'pins' ? ' menubar-pins' : m.kind === 'resident' ? ' menubar-resident' : ''), { role: 'group', 'aria-label': m.name });
+    layoutGroups(menus).forEach(function (group) {
+      var m = group.source;
+      var g = el('div', 'menubar-menu' + (group.kind === 'application' ? ' menubar-application' : m.kind === 'front' ? ' menubar-front' : m.kind === 'pins' ? ' menubar-pins' : m.kind === 'resident' ? ' menubar-resident' : ''), { role: 'group', 'aria-label': m.name });
       var glyph = el('button', 'menubar-glyph', { type: 'button', tabindex: '-1', role: 'menuitem', 'aria-label': m.name, 'aria-haspopup': 'menu', 'aria-expanded': 'false' });      /* Open after the pointer gesture, so popover light dismiss cannot
          close a panel that was opened during the same pointer-down. */
       glyph.addEventListener('click', function (e) {
         e.preventDefault();
         var first = g.querySelector('.menubar-title');
-        if (first) toggle(first, true);
+        if (first && !requestLauncher(first, true, 'first', glyph)) toggle(first, true);
       });
+      if (m.kind === 'host' && bar.hasAttribute('data-menubar-launcher')) glyph.setAttribute('popovertarget', bar.getAttribute('data-menubar-launcher'));
       g.appendChild(glyph);
-      m.titles.forEach(function (t) { g.appendChild(titleButton(t, m)); });
+      group.entries.forEach(function (e) { g.appendChild(titleButton(e.title, e.menu)); });
       if (m.kind === 'pins' && m.pins.length) {
         m.pins.forEach(function (p) { g.appendChild(pinLink(p)); });
         var more = titleButton({ id: 'pins-items', label: text('items', 'Items'), items: m.pins.map(pinRow) }, m);
@@ -1170,7 +1308,16 @@
   function ensurePanel() {
     if (panel) return;
     panel = el('div', 'menu-panel menubar-panel', { popover: '', role: 'menu', id: 'menubar-panel' });
+    panel.addEventListener('beforetoggle', function (e) {
+      if (e.target !== panel || e.newState !== 'closed') return;
+      closeSub();
+      panel.__path = null;
+      if (openTitle) associate(openTitle, false);
+      openTitle = null;
+      soon();
+    });
     panel.addEventListener('toggle', function (e) {
+      if (e.target !== panel) return;
       /* The bar says when a menu opens and closes (0.96.9), so a host does
          not redraw a menu's source while a reader is in it. */
       if (e.newState === 'open') bar.dispatchEvent(new CustomEvent('pudl:menubar-open', { bubbles: true }));
@@ -1217,12 +1364,18 @@
     lettered(wordsEl, c.label, c.letter);
     label.appendChild(wordsEl);
     /* A second line: a disabled row's reason, else its detail. */
-    var second = c.disabled && c.reason ? c.reason : c.detail;
+    var tooltipReason = c.reasons === 'tooltip' || (!c.reasons && bar.getAttribute('data-menubar-reasons') === 'tooltip');
+    var second = c.disabled && c.reason && !tooltipReason ? c.reason : c.detail;
     if (second) {
       var d = el('span', 'menubar-detail', { id: 'menubar-d' + (++uid) });
       d.textContent = second;
       label.appendChild(d);
-      if (c.disabled && c.reason) { r.setAttribute('aria-describedby', d.id); r.title = c.reason; }
+      if (c.disabled && c.reason && !tooltipReason) { r.setAttribute('aria-describedby', d.id); r.title = c.reason; }
+    }
+    if (c.disabled && c.reason && tooltipReason) {
+      var reason = el('span', 'visually-hidden', { id: 'menubar-d' + (++uid) });
+      reason.textContent = c.reason; label.appendChild(reason);
+      r.setAttribute('aria-describedby', reason.id); r.title = c.reason;
     }
     r.appendChild(label);
     if (c.letter) r.setAttribute('data-letter', c.letter);
@@ -1265,7 +1418,8 @@
      title leading to its commands. */
   function allItems() {
     var list = [];
-    menus.forEach(function (m, mi) {
+    layoutGroups(menus).forEach(function (group, mi) {
+      var m = group.source;
       if (mi) list.push('-');
       list.push({ heading: m.name });
       /* The Pins menu is short, so its commands stand in the section
@@ -1276,7 +1430,11 @@
         m.pins.forEach(function (pin) { list.push(pinRow(pin)); });
         return;
       }
-      m.titles.forEach(function (t) { list.push({ id: t.id, label: t.label, items: t.items, letter: t.letter, _title: t }); });
+      group.entries.forEach(function (e) {
+        var t = e.title;
+        if (e.menu.kind === 'host' && t.id === 'site' && bar.hasAttribute('data-menubar-launcher')) list.push({ id: t.id, label: (bar.getAttribute('data-menubar-launcher-label') || '').trim() || 'Open launcher', glyph: 'app', run: function () { requestLauncher(launcherControl, true, 'first'); } });
+        else list.push({ id: t.id, label: t.label, items: displayItems(e.menu, t, menus), letter: t.letter, _title: t });
+      });
     });
     return list;
   }
@@ -1293,6 +1451,8 @@
   }
 
   function open(title, focusWhere) {
+    if (isLauncher(title) && ribbonActive()) { chooseTab(title, focusWhere); return; }
+    if (requestLauncher(title, false, focusWhere)) return;
     if (!currentTarget()) {
       var prior = title._menu;
       render();
@@ -1304,7 +1464,7 @@
     }
     /* Unfolded into a ribbon, a title is a tab: it chooses its row of
        tools rather than opening a menu, whatever way it was reached. */
-    if (ribbonActive() && !title._menu.all && hasTools(title)) { chooseTab(title, focusWhere); return; }
+    if (ribbonActive() && !title._siteTearoff && !title._menu.all && hasTools(title)) { chooseTab(title, focusWhere); return; }
     ensurePanel();
     closeSub();
     if (openTitle && openTitle !== title) {
@@ -1319,7 +1479,8 @@
     menus = assemble();
     panel.__path = null;
     fill(panel, titleItems(info));
-    panel.setAttribute('aria-labelledby', title.id);
+    if (title._siteTearoff) { panel.removeAttribute('aria-labelledby'); panel.setAttribute('aria-label', info.title.label); }
+    else { panel.removeAttribute('aria-label'); panel.setAttribute('aria-labelledby', title.id); }
     panel.setAttribute('data-menu-anchor', title.id);
     openTitle = title;
     /* Native light dismiss treats the active title as part of its popup.
@@ -1348,17 +1509,27 @@
   }
 
   function toggle(title, keyboard) {
+    if (isLauncher(title) && ribbonActive()) { chooseTab(title, keyboard ? 'first' : null); return; }
+    if (requestLauncher(title, true, keyboard ? 'first' : null)) return;
     if (openTitle === title && panel && panel.matches(':popover-open')) { closeAll(true); return; }
     open(title, keyboard ? 'first' : null);
   }
 
-  function closeSub() {
-    if (sub && sub.matches(':popover-open')) sub.hidePopover();
-    if (panel) panel.querySelectorAll('.menubar-has-sub[aria-expanded="true"]').forEach(function (r) { r.setAttribute('aria-expanded', 'false'); });
+  function closeSub(host) {
+    var closing = submenus.filter(function (popup) { return !host || (popup !== host && (popup.parentElement === host || host.contains(popup))); });
+    closing.reverse().forEach(function (popup) {
+      if (popup._from) popup._from.setAttribute('aria-expanded', 'false');
+      if (popup.matches(':popover-open')) popup.hidePopover();
+      popup.remove();
+      submenus.splice(submenus.indexOf(popup), 1);
+    });
+    sub = submenus[0] || null;
   }
 
   function closeAll(focusTitle) {
     var t = openTitle;
+    if (t) associate(t, false);
+    openTitle = null;
     closeSub();
     if (panel && panel.matches(':popover-open')) panel.hidePopover();
     if (panel) panel.__path = null;
@@ -1380,30 +1551,34 @@
       if (first) first.focus();
       return;
     }
-    if (!sub) {
-      sub = el('div', 'menu-panel menubar-panel menubar-sub', { popover: 'manual', role: 'menu', id: 'menubar-sub' });
-      /* pudl-menu.js places a panel as it opens, on the way down; this
-         listener on the panel itself runs after it, and puts the submenu
-         beside its row instead. */
-      sub.addEventListener('toggle', function (e) { if (e.newState === 'open') placeSub(); });
+    if (c.disabled) return;
+    var hostPanel = r.closest('.menu-panel');
+    var existing = submenus.find(function (popup) { return popup._from === r; });
+    if (existing && existing.matches(':popover-open')) {
+      if (focusFirst && items(existing)[0]) items(existing)[0].focus();
+      return;
     }
-    if (sub.parentNode !== panel) panel.appendChild(sub);
-    closeSub();
-    fill(sub, c.items);
-    sub.setAttribute('aria-label', c.label);
+    closeSub(hostPanel);
+    var popup = el('div', 'menu-panel menubar-panel menubar-sub', { popover: 'manual', role: 'menu', id: submenus.length ? 'menubar-sub-' + (++uid) : 'menubar-sub' });
+    popup.addEventListener('toggle', function (e) { if (e.newState === 'open') placeSub(); });
+    hostPanel.appendChild(popup);
+    fill(popup, c.items);
+    popup.setAttribute('aria-label', c.label);
     r.setAttribute('aria-expanded', 'true');
-    sub._from = r;
+    popup._from = r;
     if (!r.id) r.id = 'menubar-row-' + (++uid);
-    sub.setAttribute('data-menu-anchor', r.id);
-    sub.setAttribute('data-menu-placement', 'beside');
-    sub.showPopover();
+    popup.setAttribute('data-menu-anchor', r.id);
+    popup.setAttribute('data-menu-placement', 'beside');
+    submenus.push(popup); sub = submenus[0];
+    popup.showPopover();
     placeSub();
-    if (focusFirst) { var f = items(sub)[0]; if (f) f.focus(); }
+    if (focusFirst) { var f = items(popup)[0]; if (f) f.focus(); }
   }
 
   function placeSub() {
-    if (!sub._from || !sub.matches(':popover-open')) return;
-    if (window.pudlMenu) window.pudlMenu.place(sub);
+    submenus.forEach(function (popup) {
+      if (popup._from && popup.matches(':popover-open') && window.pudlMenu) window.pudlMenu.place(popup);
+    });
   }
 
   function items(p) {
@@ -1417,6 +1592,13 @@
   /* Re-resolve a contributed command by its source and menu path. A
      closure from a previous opening must never outlive its availability. */
   function currentCommand(c) {
+    if (c.launcherSource) {
+      if (bar.querySelector(':scope > ul[data-menubar-launcher-actions]') !== c.launcherSource) return null;
+      var found = null;
+      function search(items) { items.forEach(function (item) { if (!item || typeof item !== 'object') return; if (c.el ? item.el === c.el : item.items && JSON.stringify(item.launcherPath) === JSON.stringify(c.launcherPath)) found = item; if (item.items) search(item.items); }); }
+      search(launcherItems());
+      return found;
+    }
     if (!c.owner) return c;
     var matches = [], path = JSON.stringify(c.commandPath);
     function visit(list) {
@@ -1451,7 +1633,14 @@
         return;
       }
     }
-    if (c.el && c.el.isConnected) c.el.click();
+    if (c.el && c.el.isConnected) {
+      if (c.el.disabled || c.el.getAttribute('aria-disabled') === 'true') return;
+      var choiceList = c.radio && c.el.tagName === 'BUTTON' && c.el.hasAttribute('value') && c.el.parentElement.parentElement;
+      if (choiceList && choiceList.hasAttribute('data-menu-radio') && !choiceList.dispatchEvent(new CustomEvent('pudl:menu-choose', {
+        bubbles: true, cancelable: true, detail: { value: c.el.value, button: c.el }
+      }))) return;
+      c.el.click();
+    }
     else if (c.href != null) location.assign(c.href);
   }
 
@@ -1471,13 +1660,20 @@
     var t = e.target.closest('.menubar-title');
     if (!t || !built.contains(t)) return;
     if (e.type === 'click') {
+      if (isLauncher(t) && !ribbonActive()) {
+        /* Keep native invocation for popups so a second press does not
+           light-dismiss before the click can toggle the launcher. */
+        var target = document.getElementById(bar.getAttribute('data-menubar-launcher'));
+        if (target && target.hasAttribute('popover')) { syncLauncherControl(t, target); closeAll(false); return; }
+      }
       /* This handler owns the toggle; suppress the button's native one. */
       e.preventDefault();
       toggle(t, e.detail === 0);
       return;
     }
-    /* With a panel open, moving to another title opens its panel. */
-    if (e.type === 'pointerover' && openTitle && openTitle !== t && panel.matches(':popover-open') && !t._menu.all && !openTitle._menu.all) open(t, null);
+    /* Boundary events also follow layout changes under a stationary
+       pointer. Only pointer movement switches an open keyboard menu. */
+    if (e.type === 'pointermove' && openTitle && openTitle !== t && panel.matches(':popover-open') && !t._menu.all && !openTitle._menu.all) open(t, null);
   }
 
   /* A row's click is the bar's alone: pudl-menu.js would close the panel
@@ -1501,9 +1697,8 @@
   function onPanelOver(e) {
     var r = e.target.closest('.menu-action');
     if (!r || !panel.contains(r) || panel.classList.contains('sheet') || (openTitle && openTitle._menu.all)) return;
-    if (sub && sub.contains(r)) return;
-    if (r.classList.contains('menubar-has-sub')) { if (!sub || sub._from !== r || !sub.matches(':popover-open')) openSub(r, false); }
-    else closeSub();
+    if (r.classList.contains('menubar-has-sub')) openSub(r, false);
+    else closeSub(r.closest('.menu-panel'));
   }
 
   /* From an open panel the arrows go from menu to menu, past the pins. */
@@ -1518,7 +1713,8 @@
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     var t = e.target;
     var title = t.closest && t.closest('.menubar-title, .menubar-pin');
-    var inSub = sub && sub.contains(t);
+    var activeSub = t.closest && t.closest('.menubar-sub');
+    var inSub = !!activeSub;
     var r = t.closest && t.closest('.menubar-panel .menu-action');
     var list = titles();
 
@@ -1567,21 +1763,22 @@
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       if (r.classList.contains('menubar-has-sub')) { openSub(r, true); return; }
-      if (openTitle && !openTitle._menu.all) { var n = step(menuTitles(list), openTitle, 1); n.focus(); open(n, 'first'); }
+      if (openTitle && !openTitle._siteTearoff && !openTitle._menu.all) { var n = step(menuTitles(list), openTitle, 1); n.focus(); open(n, 'first'); }
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      if (inSub) { var from = sub._from; closeSub(); if (from) from.focus(); return; }
+      if (inSub) { var from = activeSub._from; closeSub(activeSub.parentElement); if (from) from.focus(); return; }
       var back = host.querySelector(':scope > .menubar-back');
       if (back) { back._back(); return; }
-      if (openTitle && !openTitle._menu.all) { var p = step(menuTitles(list), openTitle, -1); p.focus(); open(p, 'first'); }
+      if (openTitle && !openTitle._siteTearoff && !openTitle._menu.all) { var p = step(menuTitles(list), openTitle, -1); p.focus(); open(p, 'first'); }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      if (inSub) { var f = sub._from; closeSub(); if (f) f.focus(); return; }
+      if (inSub) { var f = activeSub._from; closeSub(activeSub.parentElement); if (f) f.focus(); return; }
       closeAll(true);
     } else if (e.key === 'Tab') {
+      var priorTitle = openTitle;
       closeAll(false);
-      if (openTitle) openTitle.focus();
+      if (priorTitle) priorTitle.focus();
     } else if (e.key === ' ' && r.tagName === 'A') {
       e.preventDefault();
       r.click();
@@ -1657,9 +1854,11 @@
     }
     if (!chordHeld(e) || e.key.length !== 1 || e.defaultPrevented) return;
     var letter = e.key.toLowerCase();
+    /* Focus may have selected another window before its queued redraw.
+       Resolve its menu before consulting the title letters. */
+    if (!currentTarget()) render();
     if (!titleLetters[letter]) return;
     e.preventDefault();
-    if (!currentTarget()) render();
     var a = document.activeElement;
     if (a && !ownsFocus(a)) returnTo = a;
     if (collapsed) {
@@ -1779,7 +1978,7 @@
     });
   }
 
-  function sideOf(t) { return t._menu.menu.kind === 'front' ? 'front' : 'host'; }
+  function sideOf(t) { return !applicationComposition() && t._menu.menu.kind === 'front' ? 'front' : 'host'; }
 
   function chooseTab(t, focusWhere) {
     var side = sideOf(t);
@@ -1817,6 +2016,14 @@
     if (!ribbonRow) return;
     if (ribbonToggle) ribbonToggle.hidden = collapsed;
     var on = ribbonActive();
+    if (launcherControl) {
+      var launcherGlyph = built.querySelector('.menubar-menu:first-child > .menubar-glyph');
+      if (launcherGlyph) {
+        launcherGlyph.setAttribute('role', on ? 'button' : 'menuitem');
+        launcherGlyph.tabIndex = on ? 0 : -1;
+        launcherGlyph.setAttribute('aria-label', on ? (bar.getAttribute('data-menubar-launcher-label') || text('open-launcher', 'Open launcher')) : launcherControl._menu.title.label);
+      }
+    }
     built.classList.toggle('menubar-ribbon-on', on);
     /* The page's root says so while the ribbon shows, so a page can style
        for it, and a toolbar marked data-toolbar-ribbon="hide", such as a
@@ -1853,6 +2060,8 @@
       built.setAttribute('role', 'menubar');
       groups.forEach(function (g) { g.setAttribute('role', 'group'); });
       list.forEach(asMenu);
+      var launcher = document.getElementById(bar.getAttribute('data-menubar-launcher'));
+      if (launcher) syncLauncherControl(launcherControl, launcher);
       return;
     }
     /* The site's and the applet's titles together are one tab list; the
@@ -1869,6 +2078,7 @@
       x.setAttribute('role', 'tab');
       x.removeAttribute('aria-haspopup');
       x.removeAttribute('aria-expanded');
+      if (isLauncher(x)) x.removeAttribute('popovertarget');
       x.setAttribute('aria-selected', x === t ? 'true' : 'false');
       if (x === t) x.setAttribute('aria-controls', rowId); else x.removeAttribute('aria-controls');
     });
@@ -1884,7 +2094,7 @@
     var label = t._menu.title.label;
     var fresh = findTitle(t._menu.menu.kind, label);
     var tb = el('div', 'toolbar', { role: 'toolbar', id: rowId, 'aria-label': label, 'data-toolbar-fold': '', 'data-toolbar-captions': bar.getAttribute('data-menubar-ribbon-captions') || 'none' });
-    ribbonGroups(fresh ? fresh.items : t._menu.title.items, label).forEach(function (g) { tb.appendChild(g); });
+    ribbonGroups(isLauncher(t) ? launcherItems() : displayItems(t._menu.menu, fresh || t._menu.title, menus), label).forEach(function (g) { tb.appendChild(g); });
     if (old && old.getAttribute('aria-label') === label) { reconcileRibbon(old, tb, t); return; }
     var focusedCommand = old && old.contains(document.activeElement) ? document.activeElement._item : null;
     if (old) old.replaceWith(tb); else ribbonRow.appendChild(tb);
@@ -2060,6 +2270,7 @@
     if (c.disabled) { if (n.tagName === 'BUTTON') n.disabled = true; else n.setAttribute('aria-disabled', 'true'); }
     n.__ownDisabled = !!c.disabled && n.tagName === 'BUTTON';
     n._item = c;
+    if (c.launcherOpener) { n.setAttribute('popovertarget', bar.getAttribute('data-menubar-launcher')); n.setAttribute('aria-controls', bar.getAttribute('data-menubar-launcher')); n.setAttribute('aria-haspopup', 'dialog'); }
     return n;
   }
 
@@ -2081,7 +2292,17 @@
     while (n && n !== ribbonRow && !n._item) n = n.parentNode;
     if (!n || n === ribbonRow) return;
     var c = n._item;
-    if (!c || c.items) return;
+    if (!c) return;
+    if (c.launcherOpener) {
+      if (!ribbonActive() || !isLauncher(launcherControl) || n.getAttribute('popovertarget') !== bar.getAttribute('data-menubar-launcher')) { e.preventDefault(); render(); return; }
+      requestLauncher(launcherControl, true, e.detail === 0 ? 'first' : null, n, e); e.stopPropagation(); return;
+    }
+    if (c.launcherSource) {
+      var fresh = currentCommand(c);
+      if (!fresh || fresh.disabled || fresh.href !== c.href) { e.preventDefault(); e.stopPropagation(); render(); return; }
+      c = fresh;
+    }
+    if (c.items) return;
     if (n.tagName === 'A' && (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -2089,17 +2310,18 @@
     if (p && p.matches(':popover-open')) p.hidePopover();
     act(c, false);
     /* What the command changed, such as a switch's state, shows next. */
-    setTimeout(function () { if (ribbonActive()) syncRibbon(); }, 0);
+    later(function () { if (ribbonActive()) syncRibbon(); }, 0);
   }
 
   /* === Starting ========================================================== */
 
-  var pending = 0, pinsChanged = false;
+  var pending = 0, pinsChanged = false, launcherActionsChanged = false;
   function soon() {
     if (pending) return;
     pending = requestAnimationFrame(function () {
       pending = 0;
       if (!currentTarget()) { render(); return; }
+      if (launcherActionsChanged) { launcherActionsChanged = false; syncRibbon(); }
       /* Retain a valid open menu. Command state is read afresh on opening,
          and a change to the pins is drawn once it closes. */
       if (panel && panel.matches(':popover-open')) return;
@@ -2116,6 +2338,9 @@
     source = bar.querySelector('[data-menubar-source]');
     if (!source) return;
     pinsSource = bar.querySelector('[data-menubar-pins]');
+    var actionLists = bar.querySelectorAll(':scope > ul[data-menubar-launcher-actions]');
+    launcherActionsSource = actionLists[0] || null;
+    if (actionLists.length > 1) warn('only the first direct launcher actions list is used');
     built = el('div', 'menubar-row', { role: 'menubar', 'aria-label': bar.getAttribute('aria-label') || text('menu', 'Menu') });
     Array.prototype.forEach.call(bar.children, function (c) { if (c !== source && c !== pinsSource) c.setAttribute('data-menubar-fallback', ''); });
     bar.appendChild(built);
@@ -2131,11 +2356,27 @@
     });
     bar.addEventListener('focusin', function (e) {
       var from = e.relatedTarget;
-      if (!enteringBar && from && !ownsFocus(from)) returnTo = from;
+      if (!enteringBar && from && !ownsFocus(from) && !(from.matches && from.matches('[data-win-menu-id], .win-bar-more'))) returnTo = from;
     });
+    function rememberTaskbarReturn(e) {
+      var control = e.target.closest && e.target.closest('.win-bar [data-win-menu-id], .win-bar-more');
+      if (!control) return;
+      var from = e.type === 'focusin' ? e.relatedTarget : document.activeElement;
+      if (from && from !== document.body && !ownsFocus(from) && !(from.closest && from.closest('.win-bar, .menu-panel'))) returnTo = from;
+    }
+    document.addEventListener('pointerdown', rememberTaskbarReturn, true);
+    document.addEventListener('focusin', rememberTaskbarReturn);
     built.addEventListener('click', onBarPointer);
-    built.addEventListener('pointerover', onBarPointer);
+    built.addEventListener('pointermove', onBarPointer);
     bar.addEventListener('keydown', onKey);
+    function titleContext(e) {
+      var title = e.target.closest && e.target.closest('.menubar-title');
+      if (!title || !title._menu) return;
+      var info = title._menu;
+      if (!info.menu || info.menu.kind !== 'host' || !pinnableSiteTitle(info.title)) { e.preventDefault(); e.stopPropagation(); }
+    }
+    bar.addEventListener('contextmenu', titleContext, true);
+    bar.addEventListener('keydown', function (e) { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) titleContext(e); }, true);
     panel.addEventListener('click', onPanelClick);
     panel.addEventListener('pointerover', onPanelOver);
     document.addEventListener('keydown', onShortcut);
@@ -2144,6 +2385,30 @@
     window.addEventListener('blur', function () { altArmed = false; built.classList.remove('menubar-letters'); });
     render();
 
+    var launcher = document.getElementById(bar.getAttribute('data-menubar-launcher'));
+    if (launcher) {
+      var syncLauncherRoutes = function () {
+        syncLauncherControl(launcherControl, launcher);
+        built.querySelectorAll('.menubar-menu:first-child > .menubar-glyph').forEach(function (control) { syncLauncherControl(control, launcher); });
+      };
+      new MutationObserver(syncLauncherRoutes).observe(launcher, { attributes: true, attributeFilter: ['popover', 'role', 'data-launcher-presentation'] });
+      syncLauncherRoutes();
+    }
+    if (launcherControl) new MutationObserver(function () {
+      /* A host can change the retained identity's state for a persistent
+         pane. Keep its companion invoker in step without watching content. */
+      var glyph = launcherControl.previousElementSibling;
+      if (!glyph || !glyph.classList.contains('menubar-glyph')) return;
+      if (ribbonActive()) { syncLauncherControl(glyph, launcher); return; }
+      glyph.setAttribute('aria-expanded', launcherControl.getAttribute('aria-expanded') || 'false');
+      if (launcherControl.hasAttribute('aria-haspopup')) glyph.setAttribute('aria-haspopup', launcherControl.getAttribute('aria-haspopup'));
+      else glyph.removeAttribute('aria-haspopup');
+    }).observe(launcherControl, { attributes: true, attributeFilter: ['aria-expanded', 'aria-haspopup'] });
+    if (launcher) launcher.addEventListener('beforetoggle', function (e) {
+      if (e.target !== launcher) return;
+      if (launcherControl && !ribbonActive()) launcherControl.setAttribute('aria-expanded', String(e.newState === 'open'));
+      built.querySelectorAll('.menubar-menu:first-child > .menubar-glyph').forEach(function (glyph) { glyph.setAttribute('aria-expanded', String(e.newState === 'open')); });
+    });
     document.addEventListener('pudl:windows-change', soon);
     document.addEventListener('pudl:window-title', function () { render(); });
     document.addEventListener('pudl:commands-change', function () { render(); });
@@ -2157,7 +2422,7 @@
      or a page's menu coming, going, starting or being hidden. Any other
      change in the page, such as an application drawing its content, no
      longer makes the bar measure itself. */
-    var MENU_SOURCES = '[data-applet], .win, [data-page-menu]';
+    var MENU_SOURCES = '[data-applet], .win, [data-page-menu], [data-win-menu-id]';
     var concerns = function (n) { return n.nodeType === 1 && (n.matches(MENU_SOURCES) || (!!n.firstElementChild && !!n.querySelector(MENU_SOURCES))); };
     new MutationObserver(function (records) {
       if (records.some(function (r) {
@@ -2170,6 +2435,10 @@
     /* The host changes its pins list as the reader pins and unpins. */
     if (pinsSource) new MutationObserver(function () { pinsChanged = true; soon(); })
       .observe(pinsSource, { subtree: true, childList: true, characterData: true, attributes: true });
+    if (launcherActionsSource) {
+      new MutationObserver(function () { launcherActionsChanged = true; soon(); }).observe(launcherActionsSource, { subtree: true, childList: true, characterData: true, attributes: true });
+      new MutationObserver(function (records) { if (records.some(function (r) { return Array.from(r.removedNodes).indexOf(launcherActionsSource) >= 0; })) { launcherActionsChanged = true; soon(); } }).observe(bar, { childList: true });
+    }
     /* Measured on the next frame, not in the observer, since measuring
        shows the full bar for a moment and that changes what is observed. */
     var measuring = 0;
@@ -2214,6 +2483,75 @@
   }
 
   window.pudlMenubar = {
+    siteMenuDestinationId: function (id) { return typeof id === 'string' && id ? menuDestinationId(id) : null; },
+    siteMenuDestination: function (id) {
+      var item = this.siteMenus().find(function (t) { return menuDestinationId(t.id) === id; });
+      return item ? {id:id,label:item.label,glyph:item.glyph,kind:'menu',menu:item.id} : null;
+    },
+    toggleSiteMenu: function (id, opener, options) {
+      options = options || {};
+      if (!bar || !opener || !opener.isConnected) return false;
+      if (!currentTarget()) render();
+      var host = assemble().find(function (m) { return m.kind === 'host'; });
+      var title = host && host.titles.find(function (t) { return t.id === id && pinnableSiteTitle(t); });
+      if (!title) return false;
+      if (panel && panel.matches(':popover-open') && openTitle === opener) {
+        if (options.open) { var rows = items(panel); var target = options.focus === 'last' ? rows[rows.length - 1] : rows[0]; if (target) target.focus(); }
+        else closeAll(true);
+        return true;
+      }
+      opener._siteTearoff = true; opener._menu = {menu:host,title:title};
+      if (!opener.id) opener.id = 'menubar-tearoff-' + (++uid);
+      var anchor = !opener.getClientRects().length && opener.closest('.win-bar') && opener.closest('.win-bar').querySelector('.win-bar-more');
+      if (anchor) { anchor._siteTearoff = true; anchor._menu = opener._menu; opener = anchor; if (!opener.id) opener.id = 'menubar-tearoff-' + (++uid); }
+      open(opener, options.focus === 'last' ? 'last' : 'first'); return true;
+    },
+    /* Site-menu references omit front-window and resident applet menus. */
+    siteMenus: function () {
+      if (!bar) return [];
+      if (!currentTarget()) render();
+      var host = assemble().find(function (m) { return m.kind === 'host'; });
+      return host ? host.titles.filter(pinnableSiteTitle).map(function (t) { return { id: t.id, label: t.label, glyph: t.glyph || 'menu' }; }) : [];
+    },
+    siteMenuId: function (control) {
+      var title = control && control.closest && control.closest('.menubar-title');
+      var info = title && built && built.contains(title) && title._menu;
+      return info && info.menu && info.menu.kind === 'host' && pinnableSiteTitle(info.title) ? info.title.id : null;
+    },
+    siteMenuCommands: function (id) {
+      if (!bar) return [];
+      if (!currentTarget()) render();
+      var host = assemble().find(function (m) { return m.kind === 'host'; });
+      var title = host && host.titles.find(function (t) { return t.id === id; });
+      function rows(list) {
+        return list.map(function (c) {
+          if (!c || typeof c !== 'object') return c;
+          var row = Object.assign({}, c);
+          delete row.el; delete row.owner; delete row.commandPath;
+          if (c.items) row.items = rows(c.items);
+          else if (c.label) row.run = function () { if (!c.el || c.el.isConnected) act(c, false); };
+          return row;
+        });
+      }
+      return title ? rows(title.items) : [];
+    },
+    launcherButton: function (options) {
+      if (!options || !options.visible) return launcherControl;
+      function live(control) {
+        return control && control.isConnected && control.ownerDocument === document && !control.disabled && control.getAttribute('aria-disabled') !== 'true' &&
+          !control.closest('[hidden], [inert]') && control.getClientRects().length && getComputedStyle(control).visibility === 'visible';
+      }
+      if (ribbonActive() && ribbonRow) {
+        var opener = Array.prototype.find.call(ribbonRow.querySelectorAll(':scope > .toolbar button'), function (control) {
+          return control._item && control._item.launcherOpener && control.getAttribute('popovertarget') === bar.getAttribute('data-menubar-launcher') && live(control);
+        });
+        if (opener) return opener;
+      }
+      if (live(launcherControl) && launcherControl.getAttribute('role') !== 'tab') return launcherControl;
+      var glyph = built && built.querySelector('.menubar-menu:first-child > .menubar-glyph');
+      if (live(glyph) && glyph.getAttribute('popovertarget') === bar.getAttribute('data-menubar-launcher')) return glyph;
+      return titles().find(function (control) { return control._menu.all && live(control); }) || null;
+    },
     focus: function (options) { return focusBar(options); },
     /* Rows are read afresh as each menu opens, so a refresh builds the bar
        again only when its menus, titles or pins read differently (0.69.3);
@@ -2230,7 +2568,7 @@
       var list = bound.map(function (b) { return Object.assign({}, b); });
       /* The window switcher's keys, which are the windows script's and not
          rows of the bar, are listed with it. */
-      if (window.pudlWindows && window.pudlWindows.switcherKeys) window.pudlWindows.switcherKeys().forEach(function (k) {
+      if (window.pudlWindows && typeof window.pudlWindows.switcherKeys === 'function') window.pudlWindows.switcherKeys().forEach(function (k) {
         list.push({ key: k.key, shown: k.key, label: k.label, title: text('window', 'Window'), source: 'windows', disabled: false });
       });
       return list;

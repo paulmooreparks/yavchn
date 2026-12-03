@@ -224,6 +224,12 @@ Settings offers PUDL's styles and its companion colour themes (0.95.0, 0.96.0). 
 
 Pinned, and a collection shown alone, have a fifth order, Your order, at `?sort=own`, whose Arrange button turns on PUDL's reorderable list (0.97.0); each row gains a grip that is dragged, or moved with the arrow keys, Home and End, and Done or Escape ends it. Each move is saved as PUDL makes it, as an `order` on the story's pin or collected entry, numbered from 1, which the account keeps and checks like the entry's other fields. Stories never arranged come first, newest first, so a story pinned or added since stands at the top. With a filter on, the stories shown move among the places they hold in the whole list, and the others keep theirs. A view of several collections has no single order to keep, and Notes have none, so neither offers it. While stories are arranged, each row's pin and hide buttons are hidden so a press meant for the grip never removes a story.
 
+## PUDL 0.114.2 update
+
+YAVCHN vendors PUDL 0.114.2 unchanged (2026-12-03), copied from the published release after its archive's checksum was verified. This update changes no YAVCHN markup, script or stylesheet, and it takes up none of the features released since 0.97.8. The launcher, the Start menu, pinned taskbar destinations and the settling script arrive in the folder and no page loads them; adopting any of them needs its own design.
+
+Two things change for a reader without any edit here. Style in Settings and View > Style gain Alloy Bold, because PUDL's catalogue now admits it and YAVCHN lists every admitted skin. A narrow taskbar folds the labels of inactive windows down to their glyphs before it moves any window into the More menu (0.105.0), where before every window that did not fit went straight to the menu.
+
 ## Contributor content requests
 
 Contributor removal requests use persistent, source-scoped author and item exclusions, loaded before upstream background fetching. The first supported source is Hacker News. Exclusions cover direct readers, discussions, profiles, replies and search; omitted comment parents do not remove other authors' replies. Removed direct resources return 410 and noindex. HN source documents use the source adapter instead of the generic article extractor. Operator commands, restart requirements, restore safeguards and remaining policy decisions are recorded in [Content removal requests](docs/CONTENT-REQUESTS.md).

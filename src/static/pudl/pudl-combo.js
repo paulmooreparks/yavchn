@@ -8,7 +8,7 @@
        <input class="form-input" id="currency" name="currency" list="currencies" autocomplete="off">
        <datalist id="currencies">
          <option value="PHP">Philippine peso</option>
-         …
+         Ã¢â‚¬Â¦
        </datalist>
      </span>
 
@@ -19,7 +19,7 @@
    options, marked data-combo:
 
      <span class="form-select-wrap">
-       <select class="form-select" name="currency" data-combo>…</select>
+       <select class="form-select" name="currency" data-combo>Ã¢â‚¬Â¦</select>
      </span>
 
    Without the script it is a plain select. With it, a combo box stands in
@@ -47,18 +47,18 @@
    field. An option's data-combo-keys, separated by commas, are words to
    look it up by, unseen:
 
-     <option value="₱" data-combo-keys="PHP, Philippines">PHP · Philippine peso</option>
+     <option value="Ã¢â€šÂ±" data-combo-keys="PHP, Philippines">PHP Ã‚Â· Philippine peso</option>
 
-   Typing PHP, peso or Philippines finds the row, and choosing it puts ₱ in
+   Typing PHP, peso or Philippines finds the row, and choosing it puts Ã¢â€šÂ± in
    the field. Leaving the field, or pressing Enter, with exactly a key
    typed that only one option has looks the option up and puts its value
-   in the field too, so the reader with no ₱ on the keyboard types PHP and
-   gets ₱. Showing the code in the text as well tells the reader why a row
+   in the field too, so the reader with no Ã¢â€šÂ± on the keyboard types PHP and
+   gets Ã¢â€šÂ±. Showing the code in the text as well tells the reader why a row
    was found.
 
    The words the script uses are the page's own where the .combo or the
    select carries data-combo-text-open ("Show the suggestions"),
-   data-combo-text-searching ("Searching…") or data-combo-text-more
+   data-combo-text-searching ("SearchingÃ¢â‚¬Â¦") or data-combo-text-more
    ("{n} more; type to narrow them."). pudlCombo.enhance(root) takes in
    fields added later, and pudlCombo.refresh(select) shows a searchable
    select's value after a script has set it. (0.72.0)
@@ -70,7 +70,7 @@
 
      <span class="combo" data-combo-tokens>
        <input class="form-input" id="tags" name="tags" list="tag-options" value="receipts, q4">
-       <datalist id="tag-options">…</datalist>
+       <datalist id="tag-options">Ã¢â‚¬Â¦</datalist>
      </span>
 
    Without the script the reader types the values into the one field,
@@ -110,6 +110,11 @@
    shows values a script has set on the hidden input. */
 (function () {
   'use strict';
+  /* Queued timers report to pudl-settle.js when the page loaded it first,
+     so pudlSettled() knows when this script has finished (docs/SETTLED.md).
+     Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var later = pudlBusy ? pudlBusy.timeout : function (fn, ms) { return window.setTimeout(fn, ms); };
 
   var LIMIT = 100;
   var uid = 0;
@@ -151,7 +156,7 @@
     var complete = field.hasAttribute('data-combo-complete') || (select && select.hasAttribute('data-combo-complete'));
     var src = host.getAttribute('data-combo-src');
     var id = 'pudl-combo-' + (++uid);
-    var rows = [], active = -1, timer = 0, asking = null, lastQ = null;
+    var rows = [], active = -1, timer = 0, asking = null, lastQ = null, editing = false, listRevision = 0;
 
     var opener = document.createElement('button');
     opener.type = 'button';
@@ -232,12 +237,34 @@
       opener.setAttribute('aria-expanded', 'true');
       place();
     }
+    var remoteEpoch = 0, remoteTicket = null, remoteRequest = null, remoteAllowed = true;
+    function retireRemote() {
+      remoteEpoch++; remoteTicket = null; remoteRequest = null;
+      clearTimeout(timer);
+      if (asking) { asking.abort(); asking = null; }
+    }
+    panel.addEventListener('beforetoggle', function (event) {
+      if (event.newState === 'closed') {
+        retireRemote();
+        if (field.getAttribute('aria-expanded') === 'true') {
+          remoteAllowed = false;
+          listRevision++; field.setAttribute('aria-expanded', 'false'); opener.setAttribute('aria-expanded', 'false');
+          field.removeAttribute('aria-activedescendant'); active = -1;
+        }
+      }
+    });
+    field.addEventListener('blur', function () { remoteAllowed = false; retireRemote(); });
+    document.addEventListener('reset', function (event) { if (strict && event.target === select.form) { remoteAllowed = false; retireRemote(); } }, true);
     function close() {
-      if (isOpen()) panel.hidePopover();
+      retireRemote();
+      listRevision++;
       field.setAttribute('aria-expanded', 'false');
       opener.setAttribute('aria-expanded', 'false');
       field.removeAttribute('aria-activedescendant');
       active = -1;
+      /* Closing can call host code synchronously. Publish the old close
+         before that boundary so a newer opening keeps its own state. */
+      if (isOpen()) panel.hidePopover();
     }
 
     function note(text) {
@@ -296,7 +323,8 @@
     }
     var shownQ = '';
     function show(list, q) {
-      if (!list.length) { close(); return false; }
+      listRevision++;
+      if (!list.length) { draw([], q); close(); return false; }
       shownQ = q || '';
       draw(list, q);
       open();
@@ -335,11 +363,12 @@
       var now = options().filter(function (x) { return x.value === o.value; })[0];
       if (!now) { follow(); return; }
       o = now;
+      editing = false;
       close();
       if (tok) { tok.commit([o.value], true); lastQ = ''; return; }
       if (strict) {
         field.value = o.label;
-        if (select.value !== o.value) { select.value = o.value; fire(select); }
+        if (select.value !== o.value) { select.value = o.value; if (select.__pudlComboSync) select.__pudlComboSync(); fire(select); }
       } else if (field.value !== o.value) {
         field.value = o.value;
         field.__pudlComboSaid = o.value;
@@ -366,6 +395,7 @@
         if (hit) { choose(hit); return; }
       }
       field.value = chosenLabel();
+      editing = false;
     }
 
     /* Options from the server, after a pause in typing. */
@@ -373,20 +403,22 @@
       clearTimeout(timer);
       if (asking) { asking.abort(); asking = null; }
       if (!q) { close(); return; }
+      var epoch = remoteEpoch;
       timer = setTimeout(function () {
+        if (epoch !== remoteEpoch || document.activeElement !== field) return;
         var url = src.replace('{q}', encodeURIComponent(q));
         if (!sameOrigin(url)) return;
         var ctl = asking = new AbortController();
         panel.textContent = '';
         rows = [];
-        note(words(host, 'searching', 'Searching…'));
+        note(words(host, 'searching', 'SearchingÃ¢â‚¬Â¦'));
         open();
         fetch(url, { signal: ctl.signal, credentials: 'same-origin', headers: { Accept: 'text/html' } }).then(function (res) {
           var type = res.headers.get('content-type') || '';
           if (!res.ok || !sameOrigin(res.url) || type.indexOf('text/html') !== 0) throw new Error('refused');
           return res.text();
         }).then(function (html) {
-          if (asking !== ctl) return;
+          if (asking !== ctl || epoch !== remoteEpoch || !source.isConnected || document.activeElement !== field) return;
           asking = null;
           var t = document.createElement('template');
           t.innerHTML = html;
@@ -409,6 +441,7 @@
 
     field.addEventListener('input', function (e) {
       if (!e.isTrusted) return;
+      retireRemote(); remoteAllowed = true;
       if (tok) tok.split();
       var q = field.value;
       if (complete && e.inputType && e.inputType.indexOf('insert') === 0 && q) {
@@ -420,6 +453,7 @@
         }
       }
       lastQ = q;
+      editing = true;
       if (src) { ask(q); return; }
       if (!q) { close(); return; }
       show(matching(q), q);
@@ -427,18 +461,22 @@
 
     field.addEventListener('keydown', function (e) {
       if (e.ctrlKey || e.metaKey) return;
-      var q = lastQ === field.value ? field.value : '';
+      if (e.key === 'Escape' || e.key === 'Tab' || (e.altKey && e.key === 'ArrowUp')) remoteAllowed = false;
+      if (e.key === 'ArrowDown' || (e.key === 'ArrowUp' && !e.altKey)) remoteAllowed = true;
+      /* A closed filtered list retains its query until settlement or an
+         explicit browse request. Label equality does not imply browsing. */
+      var q = strict ? (editing ? lastQ : '') : (lastQ === field.value ? field.value : '');
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (!isOpen()) {
           var list = q ? matching(q) : options();
-          if (!show(list.length ? list : options(), list.length ? q : '')) return;
+          if (!show(list, q)) return;
           if (!e.altKey) setActive(0);
         } else if (!e.altKey && rows.length) setActive((active + 1) % rows.length);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         if (e.altKey) { close(); return; }
-        if (!isOpen()) { if (show(options(), '')) setActive(rows.length - 1); return; }
+        if (!isOpen()) { if (show(q ? matching(q) : options(), q)) setActive(rows.length - 1); return; }
         if (rows.length) setActive(active <= 0 ? rows.length - 1 : active - 1);
       } else if (e.key === 'Enter') {
         if (isOpen() && rows[active]) { e.preventDefault(); choose(rows[active].option); return; }
@@ -454,6 +492,7 @@
           if (tok.escape()) { e.preventDefault(); e.stopPropagation(); }
         } else if (strict) {
           if (field.value !== chosenLabel()) { e.preventDefault(); e.stopPropagation(); field.value = chosenLabel(); }
+          editing = false;
         } else if (field.value && !field.required) {
           e.preventDefault(); e.stopPropagation();
           field.value = '';
@@ -465,7 +504,7 @@
     });
     /* A browser's own change for a chosen value comes before the field is
        focused again, if it comes at all. */
-    field.addEventListener('focus', function () { field.__pudlComboSaid = undefined; });
+    field.addEventListener('focus', function () { field.__pudlComboSaid = undefined; remoteAllowed = true; });
     field.addEventListener('blur', function () {
       setTimeout(function () {
         if (document.activeElement === field) return;
@@ -477,8 +516,9 @@
     opener.addEventListener('pointerdown', function (e) { e.preventDefault(); });
     opener.addEventListener('click', function () {
       if (field.disabled || field.readOnly) return;
-      if (isOpen()) { close(); field.focus(); return; }
-      field.focus();
+      if (isOpen()) { close(); field.focus(); remoteAllowed = false; return; }
+      field.focus(); remoteAllowed = true;
+      editing = false;
       if (!show(options(), '')) return;
       if (tok) return;
       var at = rows.map(function (r) { return r.option.value; }).indexOf(current());
@@ -745,7 +785,7 @@
       }
       new MutationObserver(sync).observe(keeper, { attributes: true, attributeFilter: ['disabled', 'required', 'value'] });
       var form = keeper.form;
-      if (form) form.addEventListener('reset', function () { setTimeout(function () { field.value = ''; sync(); }, 0); });
+      if (form) form.addEventListener('reset', function () { later(function () { field.value = ''; sync(); }, 0); });
       keeper.__pudlComboSync = sync;
       values = parse(keeper.value);
       render();
@@ -803,17 +843,159 @@
     }
 
     if (strict) {
-      field.value = chosenLabel();
-      var sync = function () {
-        field.disabled = select.disabled;
-        field.required = select.required;
-        if (document.activeElement !== field) field.value = chosenLabel();
+      select.__pudlComboRemote = {
+        begin: function () {
+          syncOwnership(ownershipObserver.takeRecords());
+          if (!remoteAllowed || !select.isConnected || !wrap.isConnected || select.matches(':disabled') || field.disabled || field.readOnly || !field.getClientRects().length || field.closest('[inert]') || document.activeElement !== field) return null;
+          remoteTicket = Object.freeze({});
+          remoteRequest = { epoch: remoteEpoch, query: field.value, value: select.value, source: select.innerHTML,
+            owner: select.form, outer: select.closest('.form-select-wrap') || select };
+          return remoteTicket;
+        },
+        replace: function (ticket, optionElements, settings) {
+          syncOwnership(ownershipObserver.takeRecords());
+          var request = remoteRequest;
+          if (!remoteAllowed || !ticket || ticket !== remoteTicket || request.epoch !== remoteEpoch || request.query !== field.value ||
+              request.value !== select.value || request.source !== select.innerHTML || request.owner !== select.form ||
+              !select.isConnected || !wrap.isConnected || request.outer.nextSibling !== wrap ||
+              select.matches(':disabled') || field.disabled || field.readOnly || !field.getClientRects().length || field.closest('[inert]') || document.activeElement !== field) return false;
+          if (!Array.isArray(optionElements) || !optionElements.every(function (option) {
+            return option instanceof HTMLOptionElement && option.ownerDocument === document;
+          })) throw new TypeError('replaceOptions requires an array of option elements from this document');
+          var start = field.selectionStart, end = field.selectionEnd, direction = field.selectionDirection;
+          var selected = select.selectedIndex < 0 ? null : select.options[select.selectedIndex].cloneNode(true);
+          var fragment = document.createDocumentFragment();
+          optionElements.forEach(function (option) { fragment.appendChild(option.cloneNode(true)); });
+          if (selected && !Array.prototype.some.call(fragment.children, function (option) { return option.value === request.value; })) fragment.appendChild(selected);
+          remoteTicket = null;
+          select.replaceChildren(fragment);
+          if (selected) select.value = request.value; else select.selectedIndex = -1;
+          field.value = request.query; lastQ = request.query; editing = true;
+          field.setSelectionRange(start, end, direction);
+          if (settings && settings.open === true) show(matching(request.query), request.query);
+          else follow();
+          return true;
+        }
       };
-      new MutationObserver(sync).observe(select, { attributes: true, attributeFilter: ['disabled', 'required'], childList: true, subtree: true });
-      select.addEventListener('change', sync);
-      var form = select.form;
-      if (form) form.addEventListener('reset', function () { setTimeout(sync, 0); });
-      select.__pudlComboSync = sync;
+      var reported = false, error = null, form = null, generation = 0;
+      field.value = chosenLabel();
+      function errorState(message) {
+        if (message && !error) {
+          error = document.createElement('p');
+          error.className = 'form-error'; error.id = id + '-error';
+          wrap.after(error);
+        }
+        if (error) {
+          if (error.textContent !== message) error.textContent = message;
+          error.hidden = !message;
+          var descriptions = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(function (v) { return v && v !== error.id; });
+          if (message) descriptions.push(error.id);
+          if (descriptions.length) field.setAttribute('aria-describedby', descriptions.join(' '));
+          else field.removeAttribute('aria-describedby');
+        }
+        if (message || select.getAttribute('aria-invalid') === 'true') field.setAttribute('aria-invalid', 'true');
+        else if (!select.hasAttribute('aria-invalid')) field.removeAttribute('aria-invalid');
+        else field.setAttribute('aria-invalid', select.getAttribute('aria-invalid'));
+      }
+      function reset(event) {
+        var owner = form, ticket = ++generation;
+        /* Reset fires before native values change. A later task reads the
+           completed algorithm, unless reset was cancelled or an edit won. */
+        setTimeout(function () {
+          if (event.defaultPrevented || ticket !== generation || !select.isConnected || select.form !== owner) return;
+          shownQ = '';
+          draw([], '');
+          var retirement = listRevision + 1;
+          close();
+          if (ticket !== generation || retirement !== listRevision || !select.isConnected || select.form !== owner) return;
+          reported = false; field.value = chosenLabel(); editing = false; sync();
+        }, 0);
+      }
+      function sync() {
+        var outer = select.closest('.form-select-wrap') || select;
+        var moved = !select.isConnected || outer.nextSibling !== wrap;
+        var focused = document.activeElement === field;
+        var query = field.value;
+        if (moved) {
+          retireRemote();
+          generation++;
+          if (isOpen()) close(false);
+          if (select.isConnected) outer.after(wrap); else wrap.remove();
+          if (error) { if (select.isConnected) wrap.after(error); else error.remove(); }
+
+        }
+        if (!select.isConnected) {
+          if (form) form.removeEventListener('reset', reset);
+          form = null;
+          return;
+        }
+        if (error && wrap.nextSibling !== error) wrap.after(error);
+        var panelOwner = wrap.closest('dialog') || document.body;
+        if (panel.parentNode !== panelOwner) { close(); panelOwner.appendChild(panel); }
+        var disabled = select.matches(':disabled');
+        if (field.disabled !== disabled) field.disabled = disabled;
+        /* A query may be empty while its committed selection is valid.
+           Required semantics follow the select, not the query string. */
+        if (field.required) field.required = false;
+        if (field.getAttribute('aria-required') !== String(select.required)) field.setAttribute('aria-required', String(select.required));
+        var reference = select.getAttribute('form');
+        if (reference !== null) {
+          if (field.getAttribute('form') !== reference) field.setAttribute('form', reference);
+        } else {
+          if (field.hasAttribute('form')) field.removeAttribute('form');
+
+        }
+        if (form !== select.form) {
+          generation++;
+          if (form) form.removeEventListener('reset', reset);
+          form = select.form;
+          if (form) form.addEventListener('reset', reset);
+        }
+        var message = select.willValidate && !select.validity.valid ? select.validationMessage : '';
+        field.setCustomValidity(message);
+        if (!message) reported = false;
+        errorState(reported ? message : '');
+        if (moved) field.value = query;
+        var surface = wrap.closest('dialog, [popover]');
+        if (moved && focused && !field.disabled && field.getClientRects().length &&
+            (!surface || (surface.matches('dialog') ? surface.open : surface.matches(':popover-open')))) field.focus({ preventScroll: true });
+
+      }
+      function changed() { generation++; if (document.activeElement !== field) { field.value = chosenLabel(); editing = false; } sync(); }
+      select.addEventListener('input', changed);
+      select.addEventListener('change', changed);
+      field.addEventListener('input', function (event) {
+        generation++;
+        if (event.isTrusted) select.dispatchEvent(new CustomEvent('pudl:combo-query', { bubbles: true,
+          detail: { query: field.value, ticket: select.__pudlComboRemote.begin() } }));
+      });
+      select.addEventListener('invalid', function (event) {
+        reported = true; sync(); event.preventDefault();
+      });
+      /* Leave the proxy's event uncancelled for native interactive reporting.
+         Static validation fires the same event and never focuses it here. */
+      field.addEventListener('invalid', function () { reported = true; sync(); });
+      new MutationObserver(sync).observe(select, { attributes: true, attributeFilter: ['disabled', 'required', 'form', 'aria-invalid', 'aria-describedby'], childList: true, characterData: true, subtree: true });
+      /* Form ownership and effective fieldset disabling can change outside
+         the select itself. Equality guards keep our writes observer-stable. */
+      function syncOwnership(records) {
+        records = records.filter(function (record) {
+          if (record.type !== 'attributes' || ['hidden', 'inert'].indexOf(record.attributeName) < 0) return true;
+          return record.target === field || record.target === select || record.target.contains(select) || record.target.contains(wrap);
+        });
+        if (!records.length) return;
+        if (records.some(function (record) {
+          if (record.type === 'attributes') return record.target === field || record.target === select || record.target === wrap || record.target.contains(select) || record.target.contains(wrap);
+          return Array.prototype.some.call(record.removedNodes, function (node) {
+            return node === select || node === wrap || (node.nodeType === 1 && (node.contains(select) || node.contains(wrap)));
+          });
+        })) retireRemote();
+        sync();
+      }
+      var ownershipObserver = new MutationObserver(syncOwnership);
+      ownershipObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'form', 'id', 'hidden', 'inert'] });
+      select.__pudlComboSync = changed;
+      sync();
     }
   }
 
@@ -907,6 +1089,10 @@
 
   window.pudlCombo = {
     enhance: enhance,
+    beginOptions: function (select) { return select && select.__pudlComboRemote ? select.__pudlComboRemote.begin() : null; },
+    replaceOptions: function (select, ticket, options, settings) {
+      return !!(select && select.__pudlComboRemote && select.__pudlComboRemote.replace(ticket, options, settings));
+    },
     refresh: function (el) { if (el && el.__pudlComboSync) el.__pudlComboSync(); },
     /* A token field's values, given its input (0.80.0): values(), set(list),
        add(value) and remove(value). Null for anything else. */
