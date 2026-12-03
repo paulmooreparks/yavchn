@@ -53,7 +53,7 @@
   /* The windows' own parameters, and those the window layer declares as
      belonging to a window with data-win-params, such as r.<key>. */
   function isWinParam(name) {
-    if (name === 'open' || name === 'top' || name === 'min' || name === 'tb.order' || name.indexOf('p.') === 0) return true;
+    if (name === 'open' || name === 'top' || name === 'min' || name === 'tb.order' || name === 'z.order' || name.indexOf('p.') === 0) return true;
     if (/^d\.(left|right)$/.test(name) && document.querySelector('[data-win-layer][data-win-dock-tabs]')) return true;
     if (/^d\.(top|bottom)$/.test(name) && document.querySelector('[data-win-layer][data-win-dock-tabs="all"]')) return true;
     if (/^ds\.(left|right)$/.test(name) && document.querySelector('[data-win-layer][data-win-dock-tabs][data-win-dock-splits]')) return true;
@@ -316,7 +316,13 @@
      puts the regions right when the part of the address they show has
      changed. */
   window.addEventListener('popstate', function () {
-    if (withoutWindows(new URL(location.href)) === listPart) return;
+    var part = withoutWindows(new URL(location.href));
+    if (part === listPart) return;
+    /* A page with no regions has nothing here to put right. The history
+       entry was written by the host's own script, such as one that keeps a
+       launcher's state in the address, and that script answers for it.
+       Loading the address instead would redraw the whole page. */
+    if (!document.querySelector('[data-region]')) { listPart = part; return; }
     swap(location.pathname + location.search + location.hash, false);
   });
 

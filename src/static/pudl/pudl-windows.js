@@ -67,6 +67,20 @@
    host-supplied address without changing the workspace. */
 (function () {
   'use strict';
+  var hostAPI = window.pudlWindows || {};
+  var finishInitialReadiness;
+  window.pudlWindowsReady = new Promise(function (resolve) { finishInitialReadiness = resolve; });
+  var preparationErrors = new WeakSet();
+  var preparationDetails = new WeakMap();
+  /* Queued frames and resize deliveries report to pudl-settle.js when the
+     page loaded it first, so pudlSettled() knows when this script has
+     finished (docs/SETTLED.md). Without it these are the browser's own. */
+  var pudlBusy = window.pudlBusy;
+  var requestAnimationFrame = pudlBusy ? pudlBusy.frame : function (fn) { return window.requestAnimationFrame(fn); };
+  var cancelAnimationFrame = pudlBusy ? pudlBusy.cancelFrame : function (id) { window.cancelAnimationFrame(id); };
+  var ResizeObserver = function (fn) { return pudlBusy ? pudlBusy.ResizeObserver(fn) : new window.ResizeObserver(fn); };
+  var later = pudlBusy ? pudlBusy.timeout : function (fn, ms) { return window.setTimeout(fn, ms); };
+  var unlater = pudlBusy ? pudlBusy.cancelTimeout : function (id) { window.clearTimeout(id); };
 
   var MODES = ['floating', 'maximized', 'left', 'right', 'zone', 'dock-top', 'dock-bottom', 'dock-left', 'dock-right'];
   /* The named zones, as [left, top, right, bottom] in sixths of the inner
@@ -111,12 +125,44 @@
 
   var layer, ghost, inner, srcTemplate;
   var state = { open: [], top: null, min: {}, place: {} };
+  var taskbarDestinations = new Map(), taskbarPins = [], taskbarSlots = [];
+  var taskbarPending = new Map();
+  var taskbarProviders = new Map(), taskbarReferences = new Map(), taskbarResolutions = new Map(), taskbarScope = '';
+  var windowChoice = 0;    // explicit selection, independent of popup focus recovery
   var wins = {};           // key -> window element
+
+  /* The layer's size, kept from one reading until the layer is resized
+     (0.108.0). Laying out the windows writes each one's placement and then
+     asks whether the layer is narrow, and a fresh read after each write
+     made the browser lay the page out again for every window; a window
+     menu built for every window did the same. Two resize observers, one on
+     each of the layer's boxes, forget the reading, and the HTML standard
+     runs them after layout and before paint, so a resize is never drawn
+     with the old size: the observer that refits the windows to it runs in
+     the same step. Every script call that can change the arrangement
+     forgets it too, since the page may have resized the layer in the same
+     task, before the observers have run. Until the observers are in place,
+     and in a browser without them, every read is fresh. */
+  var layerBox = null, layerWatched = false;
+  function layerSize(side) {
+    if (!layerWatched) return side === 'w' ? layer.clientWidth : layer.clientHeight;
+    if (!layerBox) layerBox = { w: layer.clientWidth, h: layer.clientHeight };
+    return layerBox[side];
+  }
+  function layerWidth() { return layerSize('w'); }
+  function layerHeight() { return layerSize('h'); }
+  function forgetLayerSize() { layerBox = null; }
+  function watchLayerSize() {
+    if (!window.ResizeObserver) return;
+    ['content-box', 'border-box'].forEach(function (box) { new ResizeObserver(forgetLayerSize).observe(layer, { box: box }); });
+    layerWatched = true;
+  }
   var zOrder = [];         // keys, bottom to top
   var openers = {};        // key -> element that opened it, for returning focus
   var pending = {};        // key -> true while its window is loading
   var urlTimer = 0;
   var suppressClick = false;
+  var heldActivation = null;
   var defaults = [];       // keys of the windows open when the address names none
   var bare = null;         // the window parameters of the state an address naming none produced
   var closing = {};        // key -> why its window is about to close, for pudl:window-close
@@ -124,13 +170,288 @@
   var menuRuns = {};       // key -> the content's commands in its open window menu, by index
   var lastFocus = {};      // key -> the element that last had focus in the window, which it gets back
   var cancelGesture = null;
-  var policyStamp = '';
+  var policyStamp = null;
+  var policyGeneration = 0, policyDriver = false, policyPending = false, policyDeferred = false;
+  var policyOwner = null, renderDepth = 0, renderFailed = false, resumePolicy = null;
   var syncing = 0;
   var restoreSerial = 0;
   var required = [];
   var dockGroups = {};
   var dockPeek = {};
   var dockRoles = new WeakMap();
+
+  /* Content exposure is independent of shown()/window-seen. Queries read a
+     complete current map; delivery has its own baselines (WINDOW-VISIBILITY.md). */
+  var exposureReady = false, exposureRevision = 0, exposureFrame = 0, exposureEpoch = 0;
+  var exposureMap = new Map(), exposureDelivered = new WeakMap(), exposureNodes = new Set();
+  var exposureResize = null, exposureMutations = null;
+  var exposureTranslations = new WeakMap();
+  var exposureMeasurements = null;
+  var EXPOSURE_STYLE_PROPERTIES = ['overflowX', 'overflowY', 'overflowClipMargin', 'cornerShape',
+    'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius',
+    'transform', 'translate', 'rotate', 'scale', 'perspective', 'filter', 'backdropFilter', 'webkitBackdropFilter',
+    'clipPath', 'clip', 'maskImage', 'webkitMaskImage', 'maskBorderSource', 'animationName', 'mixBlendMode',
+    'backgroundBlendMode', 'visibility', 'position', 'display', 'backgroundColor', 'backgroundClip', 'opacity'];
+  function exposureStyle(el) {
+    var cached = exposureMeasurements.styles.get(el);
+    if (!cached) {
+      var css = getComputedStyle(el);
+      cached = {};
+      EXPOSURE_STYLE_PROPERTIES.forEach(function (name) { cached[name] = css[name]; });
+      exposureMeasurements.styles.set(el, cached);
+    }
+    return cached;
+  }
+  function exposureBounds(el) {
+    var cached = exposureMeasurements.bounds.get(el);
+    if (!cached) { cached = el.getBoundingClientRect(); exposureMeasurements.bounds.set(el, cached); }
+    return cached;
+  }
+  function invalidateExposure() {
+    exposureEpoch++;
+    if (!exposureReady || exposureFrame) return;
+    exposureFrame = requestAnimationFrame(deliverExposure);
+  }
+  function exposureRect(left, top, right, bottom) { return { left: left, top: top, right: right, bottom: bottom }; }
+  function intersectExposure(a, b) {
+    return exposureRect(Math.max(a.left, b.left), Math.max(a.top, b.top), Math.min(a.right, b.right), Math.min(a.bottom, b.bottom));
+  }
+  function positiveExposure(r) { return r.right > r.left && r.bottom > r.top; }
+  function uncertainExposureClip(css) {
+    return (css.overflowX === 'clip' || css.overflowY === 'clip') && css.overflowClipMargin &&
+      !/^(?:padding-box\s+)?0px$/.test(css.overflowClipMargin);
+  }
+  function exposureRadius(value, span) {
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)(px|%)$/.test(value)) return null;
+    return parseFloat(value) * (value.endsWith('%') ? span / 100 : 1);
+  }
+  function exposureRadii(css, box) {
+    if (css.cornerShape && css.cornerShape !== 'round' && css.cornerShape !== 'superellipse(1)') return null;
+    var values = [css.borderTopLeftRadius, css.borderTopRightRadius, css.borderBottomRightRadius, css.borderBottomLeftRadius];
+    var radii = values.map(function (value) {
+      var pair = value.trim().split(/\s+/), x = exposureRadius(pair[0], box.right - box.left), y = exposureRadius(pair[1] || pair[0], box.bottom - box.top);
+      return pair.length <= 2 && x != null && y != null ? { x: x, y: y } : null;
+    });
+    return radii.every(Boolean) ? radii : null;
+  }
+  function supportedExposureEffects(el, css) {
+    var transform = css.transform;
+    return (!transform || transform === 'none' || (exposureTranslations.get(el) === el.style.transform && !!el.style.transform)) &&
+      (!css.translate || css.translate === 'none') && (!css.rotate || css.rotate === 'none') && (!css.scale || css.scale === 'none') &&
+      (!css.perspective || css.perspective === 'none') && (!css.filter || css.filter === 'none') &&
+      (!css.backdropFilter || css.backdropFilter === 'none') && (!css.webkitBackdropFilter || css.webkitBackdropFilter === 'none') &&
+      (!css.clipPath || css.clipPath === 'none') && (!css.clip || css.clip === 'auto') &&
+      (!css.maskImage || css.maskImage === 'none') && (!css.webkitMaskImage || css.webkitMaskImage === 'none') &&
+      (!css.maskBorderSource || css.maskBorderSource === 'none') &&
+      (!css.animationName || css.animationName.split(',').every(function (v) { return v.trim() === 'none'; })) &&
+      (!css.mixBlendMode || css.mixBlendMode === 'normal') && (!css.backgroundBlendMode || css.backgroundBlendMode.split(',').every(function (v) { return v.trim() === 'normal'; }));
+  }
+  function uncertainExposure(el, geometryOnly) {
+    for (var n = el; n; n = n.parentElement) {
+      var css = exposureStyle(n);
+      /* visibility is inherited but descendants can override it. Without
+         scanning content, hidden/collapse is potential subtree exposure. */
+      if (!supportedExposureEffects(n, css) || (!geometryOnly && css.visibility !== 'visible')) return true;
+    }
+    return false;
+  }
+  function admittedExposureClip(el, ancestor) {
+    /* Overflow between an absolute box and its containing block does not
+       clip that box. Admit only the ordinary positioned containment path. */
+    for (var n = el; n && n !== ancestor; n = n.parentElement) {
+      var position = exposureStyle(n).position;
+      if (position === 'fixed') return false;
+      if (position !== 'absolute') continue;
+      var block = n.parentElement;
+      while (block && exposureStyle(block).position === 'static') block = block.parentElement;
+      if (!block || (block !== ancestor && !ancestor.contains(block)) || exposureStyle(block).display === 'contents') return false;
+    }
+    return !!n;
+  }
+  /* Recognize documented computed opaque RGB forms. Other serializations
+     remain unknown; unknown paint never supplies an opaque cover. */
+  function opaqueExposureColor(value) {
+    var rgb = /^rgba?\(([^)]+)\)$/.exec(value);
+    if (rgb) {
+      var parts = rgb[1].split(/\s*[,/]\s*|\s+/).filter(Boolean);
+      return parts.length === 3 || (parts.length === 4 && (parts[3] === '1' || parts[3] === '100%'));
+    }
+    var color = /^color\(srgb\s+([^)]*)\)$/.exec(value);
+    if (!color) return false;
+    var alpha = color[1].split('/');
+    return alpha.length === 1 || (alpha.length === 2 && /^(1|100%)$/.test(alpha[1].trim()));
+  }
+  function opaqueExposure(el, nodes) {
+    var css = exposureStyle(el), box = exposureBounds(el);
+    if (css.visibility !== 'visible' || !opaqueExposureColor(css.backgroundColor) || css.backgroundClip !== 'border-box') return [];
+    var radii = exposureRadii(css, box);
+    if (!radii) return [];
+    for (var n = el; n; n = n.parentElement) {
+      var style = exposureStyle(n);
+      if (style.opacity !== '1' || !supportedExposureEffects(n, style)) return [];
+      if (n !== el && (/^(auto|scroll|hidden|clip)$/.test(style.overflowX) || /^(auto|scroll|hidden|clip)$/.test(style.overflowY))) {
+        if (uncertainExposureClip(style) || !admittedExposureClip(el, n)) return [];
+        var parentRadii = exposureRadii(style, exposureBounds(n));
+        if (!parentRadii || parentRadii.some(function (r) { return r.x > 0 || r.y > 0; })) return [];
+      }
+    }
+    var bands = [exposureRect(box.left, box.top + Math.max(radii[0].y, radii[1].y), box.right, box.bottom - Math.max(radii[2].y, radii[3].y)),
+      exposureRect(box.left + Math.max(radii[0].x, radii[3].x), box.top, box.right - Math.max(radii[1].x, radii[2].x), box.bottom)];
+    return bands.map(function (band) { return clippedExposure(el, band, nodes); }).filter(positiveExposure);
+  }
+  function clientExposure(el) {
+    var cached = exposureMeasurements.clients.get(el);
+    if (!cached) {
+      var r = exposureBounds(el), x = r.left + el.clientLeft, y = r.top + el.clientTop;
+      cached = exposureRect(x, y, x + el.clientWidth, y + el.clientHeight);
+      exposureMeasurements.clients.set(el, cached);
+    }
+    return cached;
+  }
+  function viewportExposure() {
+    var v = window.visualViewport;
+    return v ? exposureRect(v.offsetLeft, v.offsetTop, v.offsetLeft + v.width, v.offsetTop + v.height)
+      : exposureRect(0, 0, document.documentElement.clientWidth, document.documentElement.clientHeight);
+  }
+  function clippedExposure(el, rect, nodes) {
+    var result = intersectExposure(rect, viewportExposure());
+    var unpainted = false;
+    if (!uncertainExposureClip(exposureStyle(layer)) && admittedExposureClip(el, layer)) result = intersectExposure(result, uncertainExposure(layer, true) ? exposureBounds(layer) : clientExposure(layer));
+    for (var n = el; n; n = n.parentElement) {
+      nodes.add(n);
+      var css = exposureStyle(n);
+      if (css.display === 'none') unpainted = true;
+      if (n === el) continue;
+      if (uncertainExposureClip(css) || !admittedExposureClip(el, n)) continue;
+      var box = uncertainExposure(n, true) ? exposureBounds(n) : clientExposure(n);
+      if (/^(auto|scroll|hidden|clip)$/.test(css.overflowX)) { result.left = Math.max(result.left, box.left); result.right = Math.min(result.right, box.right); }
+      if (/^(auto|scroll|hidden|clip)$/.test(css.overflowY)) { result.top = Math.max(result.top, box.top); result.bottom = Math.min(result.bottom, box.bottom); }
+    }
+    return unpainted ? exposureRect(0, 0, 0, 0) : result;
+  }
+  /* Subtract every cover from the surviving pieces. This accounts for a
+     union of covers without sampling points or rounding fractional gaps. */
+  function subtractExposure(pieces, cover) {
+    var next = [];
+    pieces.forEach(function (r) {
+      var hit = intersectExposure(r, cover);
+      if (!positiveExposure(hit)) { next.push(r); return; }
+      [exposureRect(r.left, r.top, r.right, hit.top), exposureRect(r.left, hit.bottom, r.right, r.bottom),
+        exposureRect(r.left, hit.top, hit.left, hit.bottom), exposureRect(hit.right, hit.top, r.right, hit.bottom)].forEach(function (part) {
+        if (positiveExposure(part)) next.push(part);
+      });
+    });
+    return next;
+  }
+  function watchExposure(nodes) {
+    if (nodes.size === exposureNodes.size && Array.from(nodes).every(function (n) { return exposureNodes.has(n); })) return;
+    if (!exposureMutations) exposureMutations = new MutationObserver(exposureRecords);
+    exposureMutations.disconnect();
+    if (window.ResizeObserver && !exposureResize) exposureResize = new ResizeObserver(invalidateExposure);
+    if (exposureResize) exposureResize.disconnect();
+    exposureNodes = nodes;
+    nodes.forEach(function (n) {
+      /* Exact geometry nodes only. Transcript children, marks and status
+         attributes do not invalidate the complete window map. */
+      exposureMutations.observe(n, { attributes: true, attributeOldValue: true });
+      if (exposureResize) exposureResize.observe(n);
+    });
+  }
+  function exposureRecords(records) {
+    if (records.some(function (record) {
+      return !/^data-win-(attention|count|count-label|running|state|lifecycle|state-label|state-detail|progress)$/.test(record.attributeName) &&
+        record.target.getAttribute(record.attributeName) !== record.oldValue;
+    })) invalidateExposure();
+  }
+  function refreshExposure() {
+    if (!exposureReady || renderDepth) return;
+    /* No measurement survives this synchronous pass. A query or a listener
+       recheck always starts fresh, including after an exceptional exit. */
+    exposureMeasurements = { styles: new WeakMap(), bounds: new WeakMap(), clients: new WeakMap() };
+    try { return measureExposure(); }
+    finally { exposureMeasurements = null; }
+  }
+  function measureExposure() {
+    var nodes = new Set(), shells = [], next = new Map();
+    Object.keys(wins).forEach(function (key) {
+      var el = wins[key], body = el.querySelector(':scope > .win-body');
+      var painted = el.isConnected && state.open.indexOf(key) >= 0 && !isHidden(state, key);
+      var shell = clippedExposure(el, exposureBounds(el), nodes);
+      if (body) nodes.add(body);
+      var contained = !!body && admittedExposureClip(body, el);
+      var uncertain = !!body && (uncertainExposure(body) || !contained);
+      var bodyBox = body ? (uncertain ? exposureBounds(body) : clientExposure(body)) : exposureRect(0, 0, 0, 0);
+      var target = body ? clippedExposure(body, contained ? intersectExposure(bodyBox, exposureBounds(el)) : bodyBox, nodes) : bodyBox;
+      var entry = { key: key, element: el, visible: false, target: target,
+        eligible: painted && !state.min[key], uncertain: uncertain, rect: shell, z: Number(el.style.zIndex) || 0,
+        opaque: painted ? opaqueExposure(el, nodes).concat(body ? opaqueExposure(body, nodes).map(function (r) { return intersectExposure(r, shell); }).filter(positiveExposure) : []) : [] };
+      next.set(key, entry);
+      if (painted && positiveExposure(shell)) shells.push(entry);
+    });
+    next.forEach(function (entry) {
+      if (!entry.eligible || !positiveExposure(entry.target)) return;
+      if (entry.uncertain) { entry.visible = true; return; }
+      var pieces = [entry.target];
+      shells.forEach(function (cover) {
+        if (cover.z > entry.z) cover.opaque.forEach(function (region) { if (pieces.length) pieces = subtractExposure(pieces, region); });
+      });
+      entry.visible = pieces.length > 0;
+    });
+    var changed = !exposureRevision || next.size !== exposureMap.size;
+    next.forEach(function (entry, key) {
+      var old = exposureMap.get(key);
+      if (!old || old.element !== entry.element || old.visible !== entry.visible) changed = true;
+    });
+    exposureMap = next;
+    if (changed) exposureRevision++;
+    watchExposure(nodes);
+    return changed;
+  }
+  function visibility(key) {
+    if (!exposureReady || renderDepth) return { ready: false, visible: false, revision: exposureRevision };
+    if (refreshExposure()) invalidateExposure();
+    var entry = exposureMap.get(key);
+    return { ready: true, visible: !!(entry && entry.visible), revision: exposureRevision };
+  }
+  function deliverExposure() {
+    exposureFrame = 0;
+    if (!exposureReady || renderDepth) return;
+    refreshExposure();
+    if (exposureMutations) exposureMutations.takeRecords();
+    var revision = exposureRevision, epoch = exposureEpoch, entries = Array.from(exposureMap.values());
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i], prior = exposureDelivered.get(entry.element);
+      if (prior && prior.key === entry.key && prior.visible === entry.visible) continue;
+      if (wins[entry.key] !== entry.element || !entry.element.isConnected) { invalidateExposure(); return; }
+      exposureDelivered.set(entry.element, { key: entry.key, visible: entry.visible });
+      entry.element.dispatchEvent(new CustomEvent('pudl:window-visibility', { bubbles: true, detail: { key: entry.key, visible: entry.visible, revision: revision } }));
+      /* Attribute records can be pending until the microtask checkpoint.
+         Observe them now before allowing an obsolete notification tail. */
+      if (exposureMutations) exposureRecords(exposureMutations.takeRecords());
+      /* A listener may grow a content-sized window without changing an
+         observed attribute. ResizeObserver has not delivered yet. */
+      if (epoch === exposureEpoch && revision === exposureRevision) refreshExposure();
+      if (epoch !== exposureEpoch || revision !== exposureRevision) { invalidateExposure(); return; }
+    }
+  }
+  function initializeExposure() {
+    if (!exposureReady) {
+      exposureReady = true;
+      window.addEventListener('resize', invalidateExposure);
+      window.addEventListener('scroll', invalidateExposure);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', invalidateExposure);
+        window.visualViewport.addEventListener('scroll', invalidateExposure);
+      }
+      document.addEventListener('scroll', function (event) {
+        /* A body viewport's own scroll moves its contents, not its visible
+           viewport. Only clipping ancestors can move a target rectangle. */
+        if (exposureNodes.has(event.target) && !event.target.matches('.win-body')) invalidateExposure();
+      }, true);
+    }
+    refreshExposure();
+    invalidateExposure();
+  }
 
   /* data-win-dock-tabs shares the side docks; data-win-dock-tabs="all"
      shares the top and bottom docks as well. */
@@ -199,14 +520,14 @@
     if (groups.length === 1) { delete d.tree; delete d.activeGroup; }
   }
   function dockBounds(edge) {
-    var w = layer.clientWidth, h = layer.clientHeight;
+    var w = layerWidth(), h = layerHeight();
     var top = dockSizePx('top'), bottom = dockSizePx('bottom');
     return sideEdge(edge) ? { x: edge === 'left' ? 0 : w - dockSizePx(edge), y: top, w: dockSizePx(edge), h: Math.max(0, h - top - bottom) }
       : { x: 0, y: edge === 'top' ? 0 : h - dockSizePx(edge), w: w, h: dockSizePx(edge) };
   }
   function dockSizePx(edge) {
     var value = getComputedStyle(layer).getPropertyValue('--dock-' + edge).trim();
-    return value.indexOf('%') >= 0 ? parseFloat(value) / 100 * (sideEdge(edge) ? layer.clientWidth : layer.clientHeight) : parseFloat(value) || 0;
+    return value.indexOf('%') >= 0 ? parseFloat(value) / 100 * (sideEdge(edge) ? layerWidth() : layerHeight()) : parseFloat(value) || 0;
   }
   function dockTrack() { return matchMedia('(pointer: coarse)').matches ? 20 : 12; }
   function groupMin(g, edge) {
@@ -346,7 +667,7 @@
   /* Whether automatic docks are collapsed at the layer's present size: the
      side docks by its width, the top and bottom docks by its height. */
   function autoCollapsed(edge) {
-    return sideEdge(edge) ? layer.clientWidth <= railThreshold() : layer.clientHeight <= collapseThreshold();
+    return sideEdge(edge) ? layerWidth() <= railThreshold() : layerHeight() <= collapseThreshold();
   }
   /* A collapsed shared dock: an icon rail at a side, its tab strip alone at
      the top or bottom. Either slides a window out over the central area. */
@@ -388,7 +709,7 @@
     var p = effectivePlacement(st, key);
     if (!p || dockEdge(p) || contentSized(key)) return out;
     var z = zoneFilled(p), share = z ? z.w : p.w;
-    var W = layer.clientWidth, inner = W, candidates = [];
+    var W = layerWidth(), inner = W, candidates = [];
     ['left', 'right'].forEach(function (edge) {
       var front = edgeFront(st, edge);
       if (!front) return;
@@ -486,6 +807,11 @@
     if (tab) tab.focus();
   }
 
+  function applyPeek() {
+    apply(state);
+    layer.dispatchEvent(new CustomEvent('pudl:windows-change', { bubbles: true, detail: copy(state) }));
+  }
+
   function dismissDockPeek(e) {
     if (!Object.keys(dockPeek).length || !e.target.closest) return;
     if (e.target.closest('[popover]:popover-open, dialog[open]')) return;
@@ -501,13 +827,13 @@
        finish first: hiding the peek changes what is in front, and a menu
        bar drawn again for that would lose the press before its click
        arrived (0.80.0). */
-    if (layer.contains(e.target)) { apply(state); return; }
+    if (layer.contains(e.target)) { applyPeek(); return; }
     var done = false;
     var finish = function () {
       if (done) return;
       done = true;
       document.removeEventListener('click', after);
-      setTimeout(function () { apply(state); }, 0);
+      later(function () { applyPeek(); }, 0);
     };
     var after = function () { finish(); };
     document.addEventListener('click', after);
@@ -588,6 +914,15 @@
     var glyph = wins[key] && wins[key].getAttribute('data-win-glyph') || 'app';
     return /^[a-z][a-z0-9-]*$/.test(glyph) ? glyph : 'app';
   }
+  function identityKind(value) {
+    return ['conversation', 'document', 'files', 'tools'].indexOf(value) >= 0 ? value : '';
+  }
+  function identityOf(key) { return identityKind(wins[key] && wins[key].getAttribute('data-win-identity-kind')); }
+  function identityMark(glyph, value) {
+    var kind = identityKind(value);
+    if (kind) setAttr(glyph, 'data-identity-kind', kind);
+    else glyph.removeAttribute('data-identity-kind');
+  }
   /* An img for a window's picture; when it fails, every mark falls back
      to the glyph together. */
   function iconImg(src, cls) {
@@ -596,13 +931,34 @@
     img.alt = '';
     img.setAttribute('aria-hidden', 'true');
     img.decoding = 'async';
-    img.addEventListener('error', function () {
-      if (failedIcons.has(src)) return;
-      failedIcons.add(src);
-      markAll();
-    });
+    img.setAttribute('data-win-picture', src);
+    if (cls === 'win-item-icon') img.hidden = true;
     img.src = src;
     return img;
+  }
+  /* Capture also follows marks cloned into shared menu and overflow rows. */
+  document.addEventListener('load', function (event) {
+    var img = event.target;
+    if (!img.matches || !img.matches('img.win-item-icon[data-win-picture]')) return;
+    img.hidden = false;
+    var glyph = img.parentElement && img.parentElement.querySelector('.win-item-glyph');
+    if (glyph) glyph.hidden = true;
+  }, true);
+  document.addEventListener('error', function (event) {
+    var img = event.target, src = img.getAttribute && img.getAttribute('data-win-picture');
+    if (!src || failedIcons.has(src)) return;
+    failedIcons.add(src); markAll();
+  }, true);
+  function destinationPicture(node, destination, fallback) {
+    var glyph = node.querySelector('.win-item-glyph'), src = destination.icon || fallback || '';
+    identityMark(glyph, destination.identityKind);
+    if (failedIcons.has(src)) src = '';
+    var picture = node.querySelector('.win-item-icon');
+    if (src && (!picture || picture.getAttribute('src') !== src)) {
+      if (picture) picture.remove();
+      picture = iconImg(src, 'win-item-icon'); glyph.before(picture);
+    } else if (!src && picture) { picture.remove(); picture = null; }
+    setHidden(glyph, !!picture && !picture.hidden);
   }
   function markAll() {
     document.querySelectorAll('[data-win-tab]').forEach(function (tab) { windowMark(tab, tab.getAttribute('data-win-tab')); });
@@ -614,6 +970,12 @@
     });
   }
 
+  function neutralCount(win) {
+    var value = Number(win.getAttribute('data-win-count'));
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  }
+  function countPhrase(value, label) { return String(value) + (label ? ' ' + label : ''); }
+
   /* title, when given, is the tooltip in place of the spoken name. */
   function windowMark(node, key, title) {
     var win = wins[key];
@@ -621,6 +983,7 @@
     var glyph = glyphOf(key), src = iconOf(key);
     var count = Number(win.getAttribute('data-win-attention'));
     count = Number.isSafeInteger(count) && count > 0 ? count : 0;
+    var neutral = neutralCount(win), neutralLabel = (win.getAttribute('data-win-count-label') || '').trim();
     var execution = executionState(win);
     var progressText = (win.getAttribute('data-win-progress') || '').trim();
     var progress = progressText ? Number(progressText) : NaN;
@@ -631,13 +994,14 @@
       icon = node.firstChild;
     }
     styleProp(icon, '--glyph', 'var(--glyph-' + glyph + ')');
+    identityMark(icon, identityOf(key));
     var picture = node.querySelector('.win-item-icon');
     if (src && !(picture && picture.getAttribute('src') === src)) {
       if (picture) picture.remove();
       picture = iconImg(src, 'win-item-icon');
       icon.before(picture);
     } else if (!src && picture) { picture.remove(); picture = null; }
-    setHidden(icon, !!picture || (!win.hasAttribute('data-win-glyph') && !node.hasAttribute('data-dock-key')));
+    setHidden(icon, (!!picture && !picture.hidden) || (!win.hasAttribute('data-win-glyph') && !node.hasAttribute('data-dock-key')));
     setText(node.querySelector('.win-item-title'), titleOf(key));
     var detail = node.querySelector('.win-item-detail');
     /* A detail that repeats the title says nothing, so it is not drawn
@@ -651,11 +1015,16 @@
       var d = detailOf(key), inStack = node.hasAttribute('data-win-stack-row') && win.getAttribute('data-win-group');
       var groupLabel = inStack ? stackMetadata(win.getAttribute('data-win-group')).label : null;
       var groupDetail = inStack ? (win.getAttribute('data-win-group-detail') || '').trim() : '';
+      styleProp(detail, '--win-title-sep', JSON.stringify(titleSep()));
       setText(detail, d); setHidden(detail, !d || d === titleOf(key) || d === groupLabel || (!!groupDetail && d === groupDetail));
     }
     var badge = node.querySelector('.win-item-attention');
     setHidden(badge, !count);
     setText(badge, count ? String(count) : '');
+    var neutralBadge = node.querySelector('.win-item-count');
+    if (!neutralBadge) { neutralBadge = document.createElement('span'); neutralBadge.className = 'badge win-item-count'; neutralBadge.setAttribute('aria-hidden', 'true'); badge.after(neutralBadge); }
+    setHidden(neutralBadge, !neutral);
+    setText(neutralBadge, neutral ? String(neutral) : '');
     var mark = node.querySelector('.win-item-running'), stackRow = node.hasAttribute('data-win-stack-row');
     /* A stack row's state is the execution-state badge (0.96.4), and shows
        the lifecycle word when there is no state (0.96.5). */
@@ -665,9 +1034,9 @@
     var meter = node.querySelector('.win-item-progress');
     setHidden(meter, progress === null);
     setText(meter, progress === null ? '' : progress + '%');
-    var label = fullTitle(key) + (count ? ', ' + count + ' ' + text('attention', 'needing attention') : '') + (execution ? ', ' + stateName(execution) : life ? ', ' + life.label : '') + (progress === null ? '' : ', ' + progress + '%');
+    var label = fullTitle(key) + (count ? ', ' + count + ' ' + text('attention', 'needing attention') : '') + (neutral ? ', ' + countPhrase(neutral, neutralLabel) : '') + (execution ? ', ' + stateName(execution) : life ? ', ' + life.label : '') + (progress === null ? '' : ', ' + progress + '%');
     setAttr(node, 'aria-label', label);
-    setAttr(node, 'title', title ? title + (execution ? ', ' + stateName(execution) : '') : label);
+    setAttr(node, 'title', title ? title + (neutral ? ', ' + countPhrase(neutral, neutralLabel) : '') + (execution ? ', ' + stateName(execution) : '') : label);
   }
 
   /* Text and hidden set only when they differ (0.69.3); setting text to
@@ -679,9 +1048,31 @@
   function soonPositionDockMenus(group) {
     if (group.__placeSoon) return;
     group.__placeSoon = true;
-    var go = function () { if (!group.__placeSoon) return; group.__placeSoon = false; if (group.isConnected) positionDockMenus(group); };
+    var go = function () { if (!group.__placeSoon) return; group.__placeSoon = false; if (group.isConnected) positionDockMenus(group, true); };
     requestAnimationFrame(go);
-    setTimeout(go, 100);
+    later(go, 100);
+  }
+
+  function fitDockLabels(group) {
+    var list = group.querySelector('.win-dock-tablist'), more = group.querySelector(':scope > .win-dock-more');
+    if (!list || !more) return;
+    var tabs = Array.from(list.querySelectorAll('[role="tab"]'));
+    tabs.forEach(function (tab) { tab.removeAttribute('data-dock-label-folded'); });
+    group.removeAttribute('data-dock-overflow');
+    more.hidden = true;
+    if (group.hasAttribute('data-dock-rail')) return;
+    function overfull() { return list.scrollWidth > list.clientWidth; }
+    function fold(selected) {
+      tabs.forEach(function (tab) {
+        if ((tab.getAttribute('aria-selected') === 'true') !== selected || !Array.from(tab.querySelectorAll('.win-item-glyph:not([hidden]),.win-item-icon:not([hidden])')).some(function (icon) { return icon.getClientRects().length && getComputedStyle(icon).visibility === 'visible'; })) return;
+        tab.setAttribute('data-dock-label-folded', '');
+        var name = tab.getAttribute('aria-label');
+        if (name) { setAttr(tab, 'title', name); setAttr(tab, 'data-tooltip', name); }
+      });
+    }
+    if (overfull()) fold(false);
+    if (overfull()) fold(true);
+    group.toggleAttribute('data-dock-overflow', overfull());
   }
 
   /* The tabs of a strip that are wholly or partly outside it, in strip
@@ -692,7 +1083,7 @@
   function fitDockMore(group) {
     var more = group.querySelector(':scope > .win-dock-more'), list = group.querySelector('.win-dock-tablist');
     if (!more) return;
-    if (group.hasAttribute('data-dock-rail')) { more.hidden = true; more.__hidden = []; return; }
+    if (group.hasAttribute('data-dock-rail') || !group.hasAttribute('data-dock-overflow')) { more.hidden = true; more.__hidden = []; return; }
     more.hidden = false;
     var clip = list.getBoundingClientRect(), from = clip.left, to = clip.left + list.clientWidth;
     var hidden = Array.prototype.filter.call(list.querySelectorAll(':scope > [data-dock-entry]'), function (entry) {
@@ -714,7 +1105,7 @@
   function openDockMore(group) {
     var more = group.querySelector(':scope > .win-dock-more'), list = group.querySelector('.win-dock-tablist');
     if (!more || !window.pudlMenu || !window.pudlMenu.openAt) return;
-    var rows = (more.__hidden || []).map(function (key) {
+    function rows() { return (more.__hidden || []).map(function (key) {
       var tab = list.querySelector('[data-dock-key="' + CSS.escape(key) + '"]');
       if (!tab) return null;
       var picture = tab.querySelector('.win-item-icon'), glyph = tab.querySelector('.win-item-glyph'), state = tab.querySelector('.win-item-state');
@@ -724,15 +1115,22 @@
         tab.click();
         tab.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       } };
-    }).filter(Boolean);
+    }).filter(Boolean); }
+    stackContext = { owner: more, rows: rows };
     var r = more.getBoundingClientRect();
     var low = (r.top + r.bottom) / 2 > window.innerHeight / 2;
-    window.pudlMenu.openAt(Math.round(r.left), Math.round(low ? r.top - 4 : r.bottom + 4), rows,
+    window.pudlMenu.openAt(Math.round(r.left), Math.round(low ? r.top - 4 : r.bottom + 4), rows(),
       { owner: more, 'for': more, edges: { top: Math.round(r.top - 4), bottom: Math.round(r.bottom + 4) } });
   }
 
-  function positionDockMenus(group) {
+  function positionDockMenus(group, refit) {
+    if (refit) fitDockLabels(group);
     fitDockMore(group);
+    if (refit) {
+      var selectedTab = group.querySelector('[role="tab"][aria-selected="true"]');
+      if (selectedTab) selectedTab.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      fitDockMore(group);
+    }
     var bounds = group.getBoundingClientRect(), list = group.querySelector('.win-dock-tablist'), clip = list.getBoundingClientRect();
     var rtl = getComputedStyle(group).direction === 'rtl';
     group.querySelectorAll('[data-dock-menu]').forEach(function (button) {
@@ -855,7 +1253,7 @@
       if (tab.hasPointerCapture && tab.hasPointerCapture(id)) tab.releasePointerCapture(id);
       /* The click a drag ends with does not select the tab. */
       group.__dragged = true;
-      setTimeout(function () { group.__dragged = false; }, 0);
+      later(function () { group.__dragged = false; }, 0);
       if (keep && drop) {
         var work = drop.destination ? placeInDock(state, key, drop.edge, drop.destination) : docked(state, key, drop.edge);
         if (work) { commit(work, true); focusDockTab(drop.edge, key); }
@@ -992,7 +1390,40 @@
     node.ratio = current ? Math.max(current.__split.min, Math.min(current.__split.max, value)) : Math.max(0.01, Math.min(0.99, value));
     commit(work, true);
   }
-  function renderDockGroups() {
+  /* Render nesting protects the whole outer tail; ownership is explicit
+     so a public call made by a listener never inherits a policy pass. */
+  function enterPolicyRender(owner) {
+    if (!renderDepth) renderFailed = false;
+    renderDepth++;
+    policyStamp = null;
+    if (!owner || owner !== policyOwner) {
+      policyGeneration++;
+      if (policyOwner) policyOwner.interrupted = true;
+      if (policyDriver) policyPending = true;
+    }
+  }
+  function leavePolicyRender(success) {
+    if (!success) {
+      renderFailed = true;
+      policyStamp = null;
+      if (policyOwner) policyOwner.failed = true;
+    }
+    renderDepth--;
+    if (renderDepth) return;
+    if (renderFailed) { policyPending = false; policyDeferred = false; return; }
+    if (policyDeferred && !syncing && state.open.length && resumePolicy) {
+      if (policyDriver) policyPending = true;
+      else resumePolicy();
+    }
+  }
+  function renderDockGroups(owner) {
+    enterPolicyRender(owner);
+    var success = false;
+    try { renderDockGroupsBody(); success = true; }
+    finally { leavePolicyRender(success); }
+  }
+  function renderDockGroupsBody() {
+    invalidateExposure();
     if (!sharedDocks()) return;
     var layout = layoutDockPanes(state), wantedGroups = new Set();
     state.open.forEach(function (k) { if (wins[k]) wins[k].removeAttribute('data-win-dock-pane'); });
@@ -1044,7 +1475,7 @@
               if (!group.isConnected) return;
               var selectedTab = group.querySelector('[role="tab"][aria-selected="true"]');
               if (selectedTab) selectedTab.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-              positionDockMenus(group);
+              positionDockMenus(group, true);
             });
           });
           group.__resizeObserver.observe(group);
@@ -1058,7 +1489,7 @@
             var menuKey = menu.getAttribute('data-dock-menu');
             if (railMode(state, edge)) dockPeek[edge] = menuKey;
             commit(raised(state, menuKey), false);
-            positionDockMenus(group);
+            positionDockMenus(group, true);
             var panel = document.getElementById('win-menu-' + menuKey);
             panel.setAttribute('data-menu-anchor', menu.id);
             openMenu(menuKey);
@@ -1073,7 +1504,7 @@
             commit(raised(state, key), false);
             focusWindow(key);
           } else if (e.target.closest('.win-dock-more')) openDockMore(group);
-          else if (e.target.closest('.win-dock-toggle')) dockMode(edge, railMode(state, edge) ? 'open' : 'rail');
+          else if (e.target.closest('.win-dock-toggle')) dockMode(edge, state.docks[edge] && state.docks[edge].mode === 'open' ? 'rail' : 'open');
         });
         group.addEventListener('keydown', function (e) {
           var menu = e.target.closest('[data-dock-menu]');
@@ -1136,6 +1567,7 @@
       }
       var firstPane = !spec.pane || spec === layout.specs.filter(function (s) { return s.edge === edge; })[0];
       var dockToggle = group.querySelector('.win-dock-toggle'), dockMore = group.querySelector('.win-dock-more');
+      var toggleFocused = document.activeElement === dockToggle;
       dockToggle.hidden = !firstPane;
       /* The More button follows the strip; the toggle stands before the
          strip in a left dock or a rail, and after the More button else. */
@@ -1143,6 +1575,7 @@
       if (edge === 'left' || rail) {
         if (group.firstElementChild !== dockToggle) group.insertBefore(dockToggle, list);
       } else if (dockMore.nextElementSibling !== dockToggle) group.insertBefore(dockToggle, dockMore.nextElementSibling);
+      if (toggleFocused && document.activeElement !== dockToggle) dockToggle.focus({ preventScroll: true });
       group.toggleAttribute('data-dock-rail', rail);
       group.toggleAttribute('data-dock-collapsed', collapsed);
       group.style.zIndex = String(4 * state.open.length + 2);
@@ -1213,10 +1646,11 @@
         var selectedTab = list.querySelector('[role="tab"][aria-selected="true"]');
         if (selectedTab) selectedTab.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
-      var toggle = group.querySelector('.win-dock-toggle'), label = collapsed ? text('dock-pin', 'Pin dock open') : text('dock-collapse', 'Collapse dock');
+      var toggle = group.querySelector('.win-dock-toggle'), label = stackText('dock-pin-button', text('dock-pin', 'Pin {edge} dock open'), { edge: text('dock-edge-' + edge, edge) });
       setAttr(toggle, 'title', label);
       setAttr(toggle, 'aria-label', label);
-      styleProp(toggle.firstChild, '--glyph', 'var(--glyph-' + (collapsed ? 'pin' : 'minimize') + ')');
+      setAttr(toggle, 'aria-pressed', state.docks[edge] && state.docks[edge].mode === 'open' ? 'true' : 'false');
+      styleProp(toggle.firstChild, '--glyph', 'var(--glyph-pin)');
       /* Placing the tabs' menu buttons measures each tab, so it waits for
          the next frame, when the page is laid out anyway, once however
          many times the windows are laid out before it (0.69.3). */
@@ -1252,7 +1686,7 @@
     var el = wins[key];
     if (!el || contentSized(key) || narrowPolicy(el) !== 'maximized') return false;
     var width = Number(layer.getAttribute('data-win-narrow-width'));
-    return layer.clientWidth <= (width > 0 && isFinite(width) ? width : NARROW);
+    return layerWidth() <= (width > 0 && isFinite(width) ? width : NARROW);
   }
 
   function effectivePlacement(st, key) {
@@ -1274,6 +1708,7 @@
     });
     var out = { open: st.open.slice(), top: st.top, min: Object.assign({}, st.min), place: place, recent: recentOf(st) };
     out.taskbarOrder = taskbarKeys(st);
+    out.zOrder = stackOf(st);
     if (!gridEmpty(st.grid)) out.grid = copyGrid(st.grid);
     if (st.docks) {
       out.docks = {};
@@ -1619,7 +2054,7 @@
 
   function dockEdge(p) { return p && p.mode.indexOf('dock-') === 0 ? p.mode.slice(5) : null; }
 
-  function narrowLayer() { return !!layer && layer.clientWidth <= NARROW; }
+  function narrowLayer() { return !!layer && layerWidth() <= NARROW; }
 
   /* The edge a docked window shows on: its own, except that a side dock
      shows at the bottom of a layer too narrow to have room beside it. */
@@ -1629,12 +2064,29 @@
   }
 
   /* The stacking order a state implies: the order as it stands, windows
-     new to it on top, and the state's top window above them all. */
+     new to it on top, and the state's top window above them all. Each
+     window's parent is read once, and the order is built with sets
+     (0.108.0); it had looked up every window's parent once for each top
+     window, which grew with the cube of the windows open. */
   function stackOf(st) {
-    var order = zOrder.filter(function (k) { return st.open.indexOf(k) >= 0; });
-    st.open.forEach(function (k) { if (order.indexOf(k) < 0) order.push(k); });
-    if (st.top && order.indexOf(st.top) >= 0) { order.splice(order.indexOf(st.top), 1); order.push(st.top); }
-    return order;
+    var source = Array.isArray(st.zOrder) ? st.zOrder : zOrder;
+    var open = new Set(st.open), seen = new Set(), order = [];
+    source.forEach(function (k) { if (open.has(k) && !seen.has(k)) { seen.add(k); order.push(k); } });
+    st.open.forEach(function (k) { if (!seen.has(k)) { seen.add(k); order.push(k); } });
+    if (st.top && seen.has(st.top)) { order.splice(order.indexOf(st.top), 1); order.push(st.top); }
+    var parents = new Map(), children = new Map();
+    order.forEach(function (k) {
+      var p = parentOf(st, k, open);
+      parents.set(k, p);
+      if (p) { if (!children.has(p)) children.set(p, []); children.get(p).push(k); }
+    });
+    var roots = order.filter(function (k) { return !parents.get(k); });
+    if (st.top && open.has(st.top)) {
+      var root = parents.get(st.top) || st.top; roots.splice(roots.indexOf(root), 1); roots.push(root);
+    }
+    var result = [];
+    roots.forEach(function (root) { result.push(root); (children.get(root) || []).forEach(function (k) { result.push(k); }); });
+    return result;
   }
 
   function edgeFront(st, edge) {
@@ -1677,6 +2129,10 @@
     if (!q.has('open')) return null;
     var st = { open: keyList(q.get('open')), top: null, min: {}, place: {} };
     st.taskbarOrder = keyList(q.get('tb.order'));
+    if (q.has('z.order')) {
+      var ordered = keyList(q.get('z.order')).filter(function (key) { return st.open.indexOf(key) >= 0; });
+      st.zOrder = st.open.filter(function (key) { return ordered.indexOf(key) < 0; }).concat(ordered);
+    }
     sharedEdges().forEach(function (edge) {
       var m = /^(auto|open|rail):([A-Za-z0-9_-]*)(?::([0-9.]*))?(?::([A-Za-z0-9_,-]*))?$/.exec(q.get('d.' + edge) || '');
       if (m) {
@@ -1717,7 +2173,8 @@
     var dockPreference = st.docks && Object.keys(st.docks).some(function (edge) { return st.docks[edge].mode !== 'auto' || st.docks[edge].size != null || !!st.docks[edge].order; });
     if (!st.open.length && !dockPreference) return [];
     var parts = ['open=' + st.open.join(',')];
-    var taskOrder = taskbarKeys(st), defaultOrder = st.open.filter(function (k) { return !parentOf(st, k); });
+    if (st.open.length) parts.push('z.order=' + stackOf(st).join(','));
+    var taskOrder = taskbarKeys(st), openSet = new Set(st.open), defaultOrder = st.open.filter(function (k) { return !parentOf(st, k, openSet); });
     if (taskOrder.join(',') !== defaultOrder.join(',')) parts.push('tb.order=' + taskOrder.join(','));
     if (st.top) parts.push('top=' + st.top);
     var mins = st.open.filter(function (k) { return st.min[k]; });
@@ -1779,7 +2236,7 @@
      window parameters at all, so the page's plain address stays plain, and
      a state with no windows open is written as an empty open=, since no
      parameters would bring the defaults back. */
-  function urlFor(st, rename) {
+  function urlFor(st, rename, keepScoped) {
     /* The page's own parameters are kept exactly as written, so that a
        readable ?path=/notes stays readable rather than becoming %2F. A
        window-scoped parameter goes with its window: it is dropped when the
@@ -1789,9 +2246,9 @@
       if (!seg) return;
       var raw = seg.split('=')[0], k = raw;
       try { k = decodeURIComponent(k.replace(/\+/g, ' ')); } catch (e) { /* leave as is */ }
-      if (k === 'open' || k === 'top' || k === 'min' || k === 'grid' || k === 'tb.order' || k.indexOf('p.') === 0 || (/^d\.(left|right|top|bottom)$/.test(k) && sharedEdge(k.slice(2))) || (/^ds\.(left|right|top|bottom)$/.test(k) && splitEdge(k.slice(3)))) return;
+      if (k === 'open' || k === 'top' || k === 'min' || k === 'grid' || k === 'tb.order' || k === 'z.order' || k.indexOf('p.') === 0 || (/^d\.(left|right|top|bottom)$/.test(k) && sharedEdge(k.slice(2))) || (/^ds\.(left|right|top|bottom)$/.test(k) && splitEdge(k.slice(3)))) return;
       var owner = scopedOwner(k);
-      if (owner) {
+      if (owner && !keepScoped) {
         if (rename && owner.key === rename.from) { parts.push(owner.prefix + '.' + rename.to + seg.slice(raw.length)); return; }
         if (st.open.indexOf(owner.key) < 0) return;
       }
@@ -1799,7 +2256,8 @@
     });
     var mine = windowParams(st);
     if (defaults.length) {
-      if (isDefault(st)) mine = [];
+      /* isDefault(st), without working the parameters out twice. */
+      if (bare !== null && mine.join('&') === bare) mine = [];
       else if (!mine.length) mine = ['open='];
     }
     parts = parts.concat(mine);
@@ -1810,19 +2268,30 @@
      fact about the content, so it lives in the markup, not the URL. It
      holds only while the parent is open and is itself a top-level window;
      otherwise the window stands on its own. */
-  function parentOf(st, key) {
+  /* open, when given, is a set of st.open, for a caller asking about every
+     window. */
+  function parentOf(st, key, open) {
     var el = wins[key];
     var p = el && el.getAttribute('data-win-parent');
-    if (!p || p === key || st.open.indexOf(p) < 0) return null;
+    if (!p || p === key || !(open ? open.has(p) : st.open.indexOf(p) >= 0)) return null;
     var pe = wins[p];
     var grand = pe && pe.getAttribute('data-win-parent');
-    return grand && st.open.indexOf(grand) >= 0 ? null : p;
+    return grand && (open ? open.has(grand) : st.open.indexOf(grand) >= 0) ? null : p;
   }
 
   function rootOf(st, key) { return parentOf(st, key) || key; }
 
   function childrenOf(st, key) {
     return st.open.filter(function (k) { return parentOf(st, k) === key; });
+  }
+  /* Every open window's children at once, for a caller asking about many. */
+  function childrenByParent(st) {
+    var open = new Set(st.open), map = new Map();
+    st.open.forEach(function (k) {
+      var p = parentOf(st, k, open);
+      if (p) { if (!map.has(p)) map.set(p, []); map.get(p).push(k); }
+    });
+    return map;
   }
 
   /* A docked window shows while it is the front of its edge, minimised or
@@ -2114,8 +2583,9 @@
   /* The topmost visible window outside the given set, for when the top
      window is minimised or closed. */
   function nextTop(st, except) {
-    for (var i = zOrder.length - 1; i >= 0; i--) {
-      var k = zOrder[i];
+    var order = stackOf(st);
+    for (var i = order.length - 1; i >= 0; i--) {
+      var k = order[i];
       if (except.indexOf(k) < 0 && st.open.indexOf(k) >= 0 && !isHidden(st, k)) return k;
     }
     return null;
@@ -2179,6 +2649,7 @@
         icon.className = 'glyph';
         icon.setAttribute('aria-hidden', 'true');
         icon.style.setProperty('--glyph', 'var(--glyph-' + glyph + ')');
+        identityMark(icon, identityOf(k));
       }
       var name = document.createElement('span');
       name.textContent = titleOf(k);
@@ -2407,9 +2878,9 @@
   /* The window a top-level window's tab or row brings forward: its topmost
      child if it has one, since that child covers it, or else itself. */
   function frontOf(st, key) {
-    var kids = childrenOf(st, key);
-    for (var i = zOrder.length - 1; i >= 0; i--) {
-      if (kids.indexOf(zOrder[i]) >= 0) return zOrder[i];
+    var kids = childrenOf(st, key), order = stackOf(st);
+    for (var i = order.length - 1; i >= 0; i--) {
+      if (kids.indexOf(order[i]) >= 0) return order[i];
     }
     return key;
   }
@@ -2499,17 +2970,25 @@
     load(key).then(function (el) {
       delete reviving[key];
       if (wins[key] || state.open.indexOf(key) < 0) return;
-      adopt(el);
+      el.setAttribute('data-win-restoring', '');
+      adopt(el, 'revive');
       announceOpen(el);
       apply(state);
-    }, function (err) {
+    }).catch(function (err) {
       delete reviving[key];
       if (window.console) console.warn('pudl-windows:', err.message);
       if (state.open.indexOf(key) >= 0 && !wins[key]) commit(closed(state, key), false);
     });
   }
 
-  function apply(st) {
+  function apply(st, owner) {
+    enterPolicyRender(owner);
+    var success = false;
+    try { applyBody(st, owner); success = true; }
+    finally { leavePolicyRender(success); }
+  }
+  function applyBody(st, owner) {
+    invalidateExposure();
     if (taskbarDrag) taskbarDrag.cancel();
     st.taskbarOrder = taskbarKeys(st);
     st.open.forEach(function (k) {
@@ -2547,25 +3026,9 @@
       gone.remove();
     });
     closing = {};
-    zOrder = zOrder.filter(function (k) { return st.open.indexOf(k) >= 0; });
-    st.open.forEach(function (k) { if (zOrder.indexOf(k) < 0) zOrder.push(k); });
-    if (st.top) { zOrder.splice(zOrder.indexOf(st.top), 1); zOrder.push(st.top); }
+    st.zOrder = stackOf(st);
+    zOrder = st.zOrder.slice();
     trackRecent(st);
-
-    /* Children stack directly above their parent, and the active window's
-       family goes to the top. */
-    var roots = zOrder.filter(function (k) { return !parentOf(st, k); });
-    if (st.top) {
-      var topRoot = rootOf(st, st.top);
-      roots.splice(roots.indexOf(topRoot), 1);
-      roots.push(topRoot);
-    }
-    var ordered = [];
-    roots.forEach(function (r) {
-      ordered.push(r);
-      zOrder.forEach(function (k) { if (parentOf(st, k) === r) ordered.push(k); });
-    });
-    zOrder = ordered;
 
     /* Docked windows stack above the rest, though nothing is let into their
        strips, so that a drag's ghost or a window's shadow never crosses one. */
@@ -2598,13 +3061,15 @@
     });
     setDocks(st);
     state = st;
+    taskbarSlots = taskbarItems(st);
     updateLinks();
     renderDocks();
     fitBarsSoon();
-    renderDockGroups();
+    renderDockGroups(owner);
     renderRows();
     syncPane();
     renderSplitters(st);
+    st.open.forEach(function (key) { if (wins[key]) wins[key].removeAttribute('data-win-restoring'); });
     announceSeen(st);
     if (taskbarArrangement) taskbarArrangement.refresh();
   }
@@ -2614,6 +3079,7 @@
   function updateLinks() {
     state.open.forEach(function (k) {
       var el = wins[k];
+      if (!el) return; // Revival decorates the replacement when it arrives.
       var mn = el.querySelector('[data-win-action="minimize"]');
       setHref(mn, urlFor(minimizeToggled(state, k)));
       if (mn) {
@@ -2690,7 +3156,11 @@
      (0.69.3), each found by its window's key, moved only when out of
      place, and changed only where it differs; before, every tab was made
      again whenever the windows were laid out. */
-  function renderDocks(only) {
+  /* With marked, a set of window keys, only the entries of those windows
+     are drawn again, and the rest are left as they are (0.108.0): a change
+     to a window's marks, such as its execution state or its attention
+     count, alters nothing else in a dock. */
+  function renderDocks(only, marked) {
     var front = active(state);
     var topRoot = front ? rootOf(state, front) : null;
     document.querySelectorAll('[data-win-dock]').forEach(function (dock) {
@@ -2699,30 +3169,93 @@
       var have = new Map(), entries = stackEntries(dock), focused = document.activeElement;
       if (stackPopup && stackPopup.button === focused) stackPopup.triggerHadFocus = true;
       Array.from(dock.children).forEach(function (a) {
-        var id = a.hasAttribute('data-win-stack') ? 'group:' + a.getAttribute('data-win-stack') : a.getAttribute('data-win-tab');
+        if (a.matches('.win-taskbar-heading, .win-taskbar-divider')) return;
+        var id = entryId(a);
         if (id && !have.has(id)) have.set(id, a); else a.remove();
       });
       have.forEach(function (a, id) { if (!entries.some(function (e) { return e.id === id; })) { a.remove(); have.delete(id); } });
+      var nodes = [], pinnedCount = entries.filter(function (entry) { return !!entry.pin; }).length;
+      var heading = dock.querySelector(':scope > .win-taskbar-heading'), divider = dock.querySelector(':scope > .win-taskbar-divider');
+      if (dock.closest('.win-bar') && pinnedCount) {
+        if (!heading) { heading = document.createElement('span'); heading.className = 'win-taskbar-heading'; heading.setAttribute('role', 'heading'); heading.setAttribute('aria-level', '2'); heading.innerHTML = '<span class="glyph" aria-hidden="true" style="--glyph:var(--glyph-pin)"></span><span class="win-taskbar-heading-text"></span>'; }
+        setText(heading.querySelector('.win-taskbar-heading-text'), text('taskbar-pinned', 'Pinned'));
+        setAttr(heading, 'aria-label', text('taskbar-pinned', 'Pinned')); nodes.push(heading);
+        if (!divider) { divider = document.createElement('span'); divider.className = 'win-taskbar-divider'; divider.setAttribute('aria-hidden', 'true'); }
+      } else { if (heading) heading.remove(); heading = null; }
+      if ((!heading || pinnedCount === entries.length) && divider) { divider.remove(); divider = null; }
       entries.forEach(function (entry, i) {
         var a = have.get(entry.id), k = entry.keys[0];
-        if (!a) {
-          a = document.createElement(entry.group ? 'button' : 'a');
-          if (entry.group) { a.setAttribute('data-win-stack', entry.group); setupStack(a); }
-          else a.setAttribute('data-win-tab', k);
+        var destination = entry.pin && taskbarDestinations.get(entry.pin), tag = entry.group || (destination && !destination.href) ? 'BUTTON' : 'A';
+        if (a && (a.tagName !== tag || (a.getAttribute('data-win-stack') || null) !== entry.group)) { if (stackPopup && stackPopup.button === a) stackPopup.close(false); a.remove(); a = null; }
+        if (a && marked && !entry.keys.some(function (key) { return marked.has(key); })) {
+          if (divider && i === pinnedCount) nodes.push(divider);
+          nodes.push(a);
+          return;
         }
-        if (dock.children[i] !== a) dock.insertBefore(a, dock.children[i] || null);
-        var cls = 'win-tab' + (entry.group ? ' win-stack' : '') + (entry.keys.every(function (key) { return state.min[key]; }) ? ' minimized' : '');
+        if (!a) {
+          a = document.createElement(tag.toLowerCase());
+          if (entry.pin) a.setAttribute('data-win-pin', entry.pin);
+          if (entry.group) { a.setAttribute('data-win-stack', entry.group); setupStack(a); }
+          else if (k) a.setAttribute('data-win-tab', k);
+          else a.type = 'button';
+        }
+        if (divider && i === pinnedCount) nodes.push(divider);
+        nodes.push(a);
+        var cls = 'win-tab' + (entry.group ? ' win-stack' : '') + (entry.keys.length && entry.keys.every(function (key) { return state.min[key]; }) ? ' minimized' : '');
         if (a.className !== cls) a.className = cls;
         if (taskbarReorderEnabled() && dock.closest('.win-bar')) { a.draggable = false; setAttr(a, 'aria-keyshortcuts', 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight'); }
         else a.removeAttribute('aria-keyshortcuts');
         if (entry.keys.indexOf(topRoot) >= 0) setAttr(a, 'aria-current', 'true'); else a.removeAttribute('aria-current');
         if (entry.group) stackMark(a, entry);
+        else if (destination) {
+          if (k) { if (!a.querySelector('.win-item-state')) a.replaceChildren(); setAttr(a, 'data-win-tab', k); if (a.tagName === 'A') setAttr(a, 'href', urlFor(raised(state, k))); windowMark(a, k, destination.label); setText(a.querySelector('.win-item-title'), destination.label); if (!iconOf(k)) { setHidden(a.querySelector('.win-item-glyph'), false); styleProp(a.querySelector('.win-item-glyph'), '--glyph', 'var(--glyph-' + destination.glyph + ', var(--glyph-window))'); } }
+          else {
+            if (a.hasAttribute('data-win-tab')) a.replaceChildren();
+            a.removeAttribute('data-win-tab');
+            if (a.tagName === 'A') setAttr(a, 'href', destination.href);
+            if (!a.firstChild) a.innerHTML = '<span class="glyph win-item-glyph" aria-hidden="true"></span><span class="win-item-title"></span>';
+            setText(a.querySelector('.win-item-title'), destination.label);
+            styleProp(a.querySelector('.win-item-glyph'), '--glyph', 'var(--glyph-' + destination.glyph + ', var(--glyph-window))');
+            setAttr(a, 'aria-label', destination.label); setAttr(a, 'title', destination.label);
+          }
+        }
         else { setAttr(a, 'href', urlFor(tabbed(state, k))); windowMark(a, k, state.min[k] ? text('minimized', '{title} (minimized)').replace('{title}', fullTitle(k)) : fullTitle(k)); }
+        if (destination) {
+          destinationPicture(a, destination, (!destination.status || destination.status === 'available') && k && iconOf(k));
+          setAttr(a, 'data-win-pin-status', destination.status || 'available');
+          setAttr(a, 'data-win-pin', entry.pin);
+          setAttr(a, 'data-win-pin-running', entry.keys.length ? 'true' : 'false');
+          if (destination.kind === 'menu') { setAttr(a, 'data-win-menu-id', destination.menu); setAttr(a, 'aria-haspopup', 'menu'); if (!a.querySelector('.win-item-menu-caret')) { var caret = document.createElement('span'); caret.className = 'glyph win-item-menu-caret'; caret.setAttribute('aria-hidden', 'true'); caret.style.setProperty('--glyph', 'var(--glyph-caret)'); a.appendChild(caret); } }
+          else { a.removeAttribute('data-win-menu-id'); if (!entry.group) a.removeAttribute('aria-haspopup'); }
+          var unavailable = !entry.keys.length && (destination.disabled || taskbarPending.has(entry.pin));
+          setAttr(a, 'aria-disabled', unavailable ? 'true' : 'false');
+          setAttr(a, 'aria-busy', taskbarPending.has(entry.pin) ? 'true' : 'false');
+          if (a.tagName === 'A') {
+            if (unavailable) { a.removeAttribute('href'); setAttr(a, 'tabindex', '0'); }
+            else a.removeAttribute('tabindex');
+          }
+          var name = stackText(entry.keys.length ? 'taskbar-pinned-running' : 'taskbar-pinned-idle', entry.keys.length ? '{title}, pinned' : '{title}, pinned, not open', { title: a.getAttribute('aria-label') || destination.label });
+          if (destination.kind === 'menu') { name = stackText('taskbar-pinned-menu', '{title}, pinned menu', {title:destination.label}); if (!a.hasAttribute('aria-expanded')) a.setAttribute('aria-expanded','false'); }
+          if (destination.status && destination.status !== 'available') name = destination.label + ', ' + text('taskbar-status-' + destination.status, destination.status);
+          var progress = a.querySelector('.win-pin-progress');
+          if (taskbarPending.has(entry.pin)) {
+            if (!progress) { progress = document.createElement('span'); progress.className = 'spinner win-pin-progress'; progress.setAttribute('aria-hidden', 'true'); a.appendChild(progress); }
+            name += ', ' + text('taskbar-opening', 'Opening');
+          } else if (progress) progress.remove();
+          setAttr(a, 'aria-label', name); setAttr(a, 'title', name);
+        }
       });
-      if (focusedHere && focused && !focused.isConnected && !stackPopup) recoverStackFocus(dock, focused.getAttribute('data-win-stack') || groupKey(focused.getAttribute('data-win-tab')) || '', focused.getAttribute('data-win-tab'));
+      nodes.forEach(function (node, i) { if (dock.children[i] !== node) dock.insertBefore(node, dock.children[i] || null); });
+      if (focusedHere && focused && !focused.isConnected) { var replacement = nodes.find(function (node) { return entryId(node) === entryId(focused); }); if (replacement) replacement.focus({preventScroll:true}); }
+      if (focusedHere && focused && !focused.isConnected && !stackPopup && !dock.contains(document.activeElement)) recoverStackFocus(dock, focused.getAttribute('data-win-stack') || groupKey(focused.getAttribute('data-win-tab')) || '', focused.getAttribute('data-win-tab'));
 
     });
     if (stackPopup) stackPopup.refresh();
+    document.querySelectorAll('[data-win-pin-toggle]').forEach(function (button) {
+      var id = button.getAttribute('data-win-pin-toggle'), d = taskbarDestinations.get(id);
+      setAttr(button, 'aria-pressed', taskbarPins.indexOf(id) >= 0 ? 'true' : 'false');
+      if (button.tagName === 'BUTTON') button.disabled = !d || (taskbarPins.indexOf(id) < 0 && (!d.pinnable || (!!d.status && d.status !== 'available')));
+    });
     refreshStackContext();
   }
 
@@ -2737,6 +3270,7 @@
     var front = active(state);
     var topRoot = front ? rootOf(state, front) : null;
     var stale = new Set(document.querySelectorAll('.md-row-child[data-win-child]'));
+    var kids = childrenByParent(state);
     document.querySelectorAll('.md-row a[data-win-open]').forEach(function (link) {
       var row = link.closest('.md-row');
       if (!row || row.classList.contains('md-row-child') || row.__pudlSeen === renderRows.pass) return;
@@ -2751,7 +3285,7 @@
       if (state.open.indexOf(key) < 0 || row.closest('[popover]')) return;
 
       var after = row;
-      childrenOf(state, key).forEach(function (c) {
+      (kids.get(key) || []).forEach(function (c) {
         var child = after.nextElementSibling;
         if (!(child && child.getAttribute('data-win-child') === c)) {
           child = document.createElement('div');
@@ -2794,7 +3328,9 @@
     var md = layer.getAttribute('data-win-pane') === 'off' ? null : layer.closest('.md-layout');
     if (md) {
       var any = state.open.some(function (k) { return defaults.indexOf(k) < 0 && !isHidden(state, k); });
-      md.setAttribute('data-md-pane', any ? 'detail' : 'list');
+      var pane = any ? 'detail' : 'list';
+      /* Turning the panes over can resize the layer. */
+      if (md.getAttribute('data-md-pane') !== pane) { md.setAttribute('data-md-pane', pane); forgetLayerSize(); }
     }
     linkAll('a[data-win-back]', urlFor(allMinimized(state)), anyShowing(state));
     linkAll('a[data-win-restore]', urlFor(allRestored(state)), anyMinimized(state));
@@ -2812,7 +3348,7 @@
   /* Applies a state and records it in the URL. Opening a window and split
      arrangement operations push history; ordinary placement replaces it. */
   function commit(st, push, rename) {
-    clearTimeout(urlTimer);
+    unlater(urlTimer);
     if (rename && taskbarArrangement) taskbarArrangement.remap(rename.from, rename.to);
     apply(st);
     var url = urlFor(st, rename);
@@ -2822,7 +3358,7 @@
          The page is already right, so the address is written again once
          things are quiet. */
       try { history[push ? 'pushState' : 'replaceState'](history.state, '', url); }
-      catch (err) { urlTimer = setTimeout(function () { commit(state, false); }, URL_DELAY * 10); }
+      catch (err) { urlTimer = later(function () { commit(state, false); }, URL_DELAY * 10); }
     }
     layer.dispatchEvent(new CustomEvent('pudl:windows-change', { bubbles: true, detail: copy(st) }));
   }
@@ -2832,8 +3368,8 @@
      may replace its history entry. */
   function commitSoon(st) {
     apply(st);
-    clearTimeout(urlTimer);
-    urlTimer = setTimeout(function () { commit(state, false); }, URL_DELAY);
+    unlater(urlTimer);
+    urlTimer = later(function () { commit(state, false); }, URL_DELAY);
   }
 
   /* === Loading and adopting windows ====================================== */
@@ -2931,7 +3467,7 @@
      has it, by id or by name, and otherwise goes to the new body; a notice
      in the new content is announced. */
   var WINDOW_HEADER = 'X-PUDL-Window';
-  var STATUS_ATTRS = ['data-win-glyph', 'data-win-icon', 'data-win-attention', 'data-win-running', 'data-win-state', 'data-win-lifecycle', 'data-win-state-label', 'data-win-state-detail', 'data-win-state-title', 'data-win-status-rows', 'data-win-progress'];
+  var STATUS_ATTRS = ['data-win-glyph', 'data-win-icon', 'data-win-identity-kind', 'data-win-attention', 'data-win-count', 'data-win-count-label', 'data-win-running', 'data-win-state', 'data-win-lifecycle', 'data-win-state-label', 'data-win-state-detail', 'data-win-state-title', 'data-win-status-rows', 'data-win-progress'];
   var announceRegion = null;
 
   function announce(words) {
@@ -2945,7 +3481,7 @@
     }
     /* Emptied first, so the same words said twice are said again. */
     announceRegion.textContent = '';
-    setTimeout(function () { announceRegion.textContent = words; }, 50);
+    later(function () { announceRegion.textContent = words; }, 50);
   }
 
   /* The window element in a piece of markup: the one with the key, or the
@@ -2958,6 +3494,7 @@
   }
 
   function swapIn(key, fresh) {
+    invalidateExposure();
     var win = wins[key];
     var body = win && win.querySelector('.win-body'), next = fresh && fresh.querySelector('.win-body');
     if (!body || !next) return false;
@@ -3079,9 +3616,40 @@
     catch (err) { return false; }
   }
 
-  function adopt(el) {
+  function reportPreparation(error) {
+    layer.dispatchEvent(new CustomEvent('pudl:window-prepare-error', { bubbles: true, detail: preparationDetails.get(error) }));
+  }
+
+  function prepareWindow(el, reason, deferredReport) {
+    var key = el.getAttribute('data-win'), parent = el.parentNode, connected = el.isConnected;
+    var context = { key: key, window: el, reason: reason };
+    try {
+      var prepare = hostAPI.prepare;
+      if (prepare == null) return;
+      if (typeof prepare !== 'function') throw new TypeError('pudlWindows.prepare must be a function');
+      var result = prepare(context);
+      if (result != null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+        Promise.resolve(result).catch(function () {});
+        throw new TypeError('Asynchronous window preparation is not supported');
+      }
+      if (context.key !== key || context.window !== el || el.getAttribute('data-win') !== key ||
+          el.parentNode !== parent || el.isConnected !== connected) throw new Error('Window preparation changed identity or attachment');
+    } catch (cause) {
+      var error = new Error('Window preparation failed for ' + key);
+      error.stage = 'prepare'; error.cause = cause;
+      preparationErrors.add(error);
+      preparationDetails.set(error, { key: key, window: el, reason: reason, error: error });
+      if (el.isConnected) el.remove();
+      if (!deferredReport) reportPreparation(error);
+      throw error;
+    }
+  }
+
+  function adopt(el, reason, prepared) {
     var key = el.getAttribute('data-win');
+    if (!prepared) prepareWindow(el, reason);
     wins[key] = el;
+    destinationOf(key);
     if (contentSized(key) && el.getAttribute('data-win-narrow') === 'maximized') console.warn('pudl-windows: data-win-narrow is ignored on content-sized window ' + key);
     if (!el.parentNode || el.parentNode !== layer) layer.insertBefore(el, ghost);
 
@@ -3364,6 +3932,7 @@
       } }, extra || {});
     }
     var page = win.querySelector('.win-head a[data-win-action="page"]');
+    list = list.concat(destinationCommands(destinationOf(rootOf(state, key))));
     if (win.__winStatuses && win.__winStatuses.available()) list.push(command('status', text('status', 'Window status'), 'status'));
     if (page) list.push(command('page', text('page', 'Open as a page'), 'page'));
     if (shareURL(key)) list.push(command('copy-link', text('copy-link', 'Copy the link'), 'copy-link'));
@@ -3499,6 +4068,11 @@
 
   function runCommand(key, cmd) {
     if (!wins[key]) return;
+    if (/^taskbar-(pin|unpin|new)$/.test(cmd)) {
+      var destinationCommand = menuCommands(key).find(function (c) { return c.id === cmd; });
+      if (destinationCommand && !destinationCommand.disabled) destinationCommand.run();
+      return;
+    }
     if (restricted(key) && (['maximize', 'dock', 'undock', 'reset'].indexOf(cmd) >= 0 || /^(snap|dock|dockto|dockmerge|dockarrange):/.test(cmd))) return;
     var p = state.place[key];
     if (cmd === 'page') {
@@ -3747,7 +4321,7 @@
     var edge = shownEdge(state, key);
     if (sharedEdge(edge) && railMode(state, edge) && dockPeek[edge] !== key) {
       dockPeek[edge] = key;
-      apply(state);
+      applyPeek();
     }
     var now = document.activeElement;
     if (now && el.contains(now) && !now.closest('.menu-panel')) return;
@@ -3781,21 +4355,27 @@
   /* beside, from a link marked data-win-beside, is the zone the window
      opens in; a maximised opener then takes the other half, so the two
      stand side by side. */
+  function openResult(key, status, error) {
+    return { key: key, status: status, window: wins[key] || null, error: error || null };
+  }
   function open(key, from, beside) {
     if (wins[key]) {
+      windowChoice++;
       commit(beside && !restricted(key) && !dockOnly(key) ? snapped(state, key, beside) : raised(state, key), false);
       focusWindow(key);
-      return;
+      return Promise.resolve(openResult(key, 'existing'));
     }
-    if (pending[key]) return;
+    if (pending[key]) return pending[key];
     pending[key] = true;
     var host = hostOf(from);              // read now: the opener may close while this loads
-    var asked = document.activeElement;
-    load(key).then(function (el) {
+    var asked = document.activeElement, askedTop = state.top, askedChoice = windowChoice;
+    return pending[key] = load(key).then(function (el) {
       delete pending[key];
-      if (wins[key]) return;            // opened meanwhile, by Back or Forward
-      var take = focusUnmoved(asked);
-      adopt(el);
+      if (wins[key]) return openResult(key, 'existing'); // opened meanwhile, by Back or Forward
+      /* Popup dismissal may restore DOM focus while the requested window loads.
+         Only an intervening window selection should preserve the previous top. */
+      var keepTop = state.top !== askedTop || windowChoice !== askedChoice, take = !keepTop && focusUnmoved(asked);
+      adopt(el, 'open');
       var st = copy(state);
       st.open.push(key);
       var opener = host && wins[host] ? host : null;
@@ -3803,17 +4383,19 @@
                                      innerW(), innerH(), narrowPolicy(el) === 'maximized' ? { w: 0, h: 0 } : null);
       var other = { left: 'right', right: 'left' }[beside];
       if (other && opener && st.place[opener].mode === 'maximized' && !restricted(opener)) st.place[opener] = inZoneNamed(st.place[opener], other);
-      st.top = key;
+      if (!keepTop) st.top = key;
       openers[key] = from || null;
       commit(st, true);
       announceOpen(el);
       if (take) focusWindow(key);
-    }, function (err) {
+      return openResult(key, 'opened');
+    }).catch(function (err) {
       delete pending[key];
       /* The window could not be built, so fall back on the item's own page,
          which is where the link pointed all along. */
       if (window.console) console.warn('pudl-windows:', err.message);
-      if (from && from.href) location.href = from.href;
+      if (!preparationErrors.has(err) && from && from.href) { try { location.href = from.href; } catch (_) { /* The failed result still reaches the host. */ } }
+      return openResult(key, 'failed', err);
     });
   }
 
@@ -3823,24 +4405,24 @@
      returns to the old window. If the new window is already open it is
      brought forward and the old one closes. */
   function replaceWith(oldKey, key, from) {
-    if (requiredWindow(oldKey) || childrenOf(state, oldKey).some(requiredWindow)) return;
-    if (!wins[oldKey] || oldKey === key) { open(key, from); return; }
+    if (requiredWindow(oldKey) || childrenOf(state, oldKey).some(requiredWindow)) return Promise.resolve(openResult(key, 'blocked'));
+    if (!wins[oldKey] || oldKey === key) return open(key, from);
     if (wins[key]) {
       markClosing(oldKey, 'replace');
       commit(closed(raised(state, key), oldKey), true);
       focusWindow(key);
-      return;
+      return Promise.resolve(openResult(key, 'existing'));
     }
-    if (pending[key]) return;
+    if (pending[key]) return pending[key];
     pending[key] = true;
     var asked = document.activeElement;
-    load(key).then(function (el) {
+    return pending[key] = load(key).then(function (el) {
       delete pending[key];
-      if (wins[key]) return;
+      if (wins[key]) return openResult(key, 'existing');
       /* Judged before the old window closes, since closing it would drop
          focus to the page if focus was inside it. */
       var take = focusUnmoved(asked);
-      adopt(el);
+      adopt(el, 'replace');
       var st = copy(state);
       if (!wins[oldKey] || st.open.indexOf(oldKey) < 0) {
         st.open.push(key);
@@ -3849,6 +4431,7 @@
         st.open.splice(st.open.indexOf(oldKey) + 1, 0, key);
         if (taskbarArrangement) taskbarArrangement.remap(oldKey, key);
         st.taskbarOrder = taskbarKeys(st).map(function (k) { return k === oldKey ? key : k; }).filter(function (k, i, all) { return all.indexOf(k) === i; });
+        st.zOrder = st.zOrder.map(function (k) { return k === oldKey ? key : k; }).filter(function (k, i, all) { return all.indexOf(k) === i; });
         st.place[key] = Object.assign({}, st.place[oldKey]);
         delete st.min[key];
         markClosing(oldKey, 'replace');
@@ -3859,10 +4442,12 @@
       commit(st, true);
       announceOpen(el);
       if (take) focusWindow(key);
-    }, function (err) {
+      return openResult(key, 'opened');
+    }).catch(function (err) {
       delete pending[key];
       if (window.console) console.warn('pudl-windows:', err.message);
-      if (from && from.href) location.href = from.href;
+      if (!preparationErrors.has(err) && from && from.href) { try { location.href = from.href; } catch (_) { /* The failed result still reaches the host. */ } }
+      return openResult(key, 'failed', err);
     });
   }
 
@@ -3888,6 +4473,7 @@
     var st = copy(state);
     st.open[st.open.indexOf(oldKey)] = key;
     st.taskbarOrder = st.taskbarOrder.map(function (k) { return k === oldKey ? key : k; });
+    st.zOrder = st.zOrder.map(function (k) { return k === oldKey ? key : k; });
     if (st.top === oldKey) st.top = key;
     [st.min, st.place].forEach(function (m) { move(m, oldKey, key); });
     Object.keys(st.docks || {}).forEach(function (edge) {
@@ -3900,8 +4486,6 @@
       if (dockPeek[edge] === oldKey) dockPeek[edge] = key;
     });
     [wins, openers, closing, homes, menuRuns, lastFocus].forEach(function (m) { move(m, oldKey, key); });
-    var z = zOrder.indexOf(oldKey);
-    if (z >= 0) zOrder[z] = key;
     layer.querySelectorAll('.win[data-win-parent="' + CSS.escape(oldKey) + '"]').forEach(function (child) {
       child.setAttribute('data-win-parent', key);
     });
@@ -3982,30 +4566,42 @@
 
   /* Brings the page in line with a URL, after Back or Forward or at start.
      An address that names no windows opens the page's default windows. */
-  function sync(push) {
+  function sync(push, excluded) {
     var serial = ++restoreSerial;
     syncing++;
+    var finished = false;
+    function finishSync() { if (!finished) { finished = true; syncing--; } }
     var named = readURL();
     var st = named || { open: defaults.slice(), top: null, min: {}, place: {} };
     required.forEach(function (k) { if (st.open.indexOf(k) < 0) st.open.unshift(k); });
-    dockPeek = {};
+    if (excluded) excluded.forEach(function (k) { st = closed(st, k); });
     var missing = st.open.filter(function (k) { return !wins[k]; });
     var loaded = {};
     return Promise.all(missing.map(function (k) {
-      return load(k).then(function (el) { if (serial !== restoreSerial) return null; loaded[k] = el; adopt(el); announceOpen(el); return null; },
+      return load(k).then(function (el) { if (serial !== restoreSerial) return null; loaded[k] = el; return null; }).catch(
                           function (err) {
                             if (window.console) console.warn('pudl-windows:', err.message);
                             return k;
                           });
     })).then(function (failed) {
-      syncing--;
-      if (serial !== restoreSerial) return;
+      if (serial !== restoreSerial) { finishSync(); return { status: 'superseded' }; }
       failed.forEach(function (k) { if (k) st = closed(st, k); });
-      /* A change made meanwhile from the arrangement before this one, such
-         as one a listener on pudl:window-open makes, takes out the windows
-         just loaded; they are put back, since this arrangement names them
-         (0.80.0). */
-      st.open.forEach(function (k) { if (!wins[k] && loaded[k]) adopt(loaded[k]); });
+      var staged = st.open.filter(function (k) { return !wins[k] && loaded[k]; });
+      try {
+        staged.forEach(function (k) { prepareWindow(loaded[k], 'restore', true); });
+      } catch (err) {
+        finishSync();
+        /* Repair only the address, preserving host fields and history data.
+           Applying state here would move the surface this failure retains. */
+        try { history.replaceState(history.state, '', urlFor(state, null, true)); }
+        catch (addressError) { preparationDetails.get(err).addressError = addressError; }
+        reportPreparation(err);
+        return { status: 'failed', error: err };
+      }
+      if (serial !== restoreSerial) { finishSync(); return { status: 'superseded' }; }
+      Object.keys(wins).forEach(function (key) { wins[key].setAttribute('data-win-restoring', ''); });
+      dockPeek = {};
+      staged.forEach(function (k) { loaded[k].setAttribute('data-win-restoring', ''); adopt(loaded[k], 'restore', true); });
       st.open.filter(function (k) { return !wins[k]; }).forEach(function (k) { st = closed(st, k); });
       /* A placement the address gives keeps its size, which the address
          has already checked, and is only brought back inside the layer; a
@@ -4015,11 +4611,17 @@
         st.place[k] = st.place[k] ? clampPlacement(st.place[k], innerW(), innerH(), { w: 0, h: 0 })
                                   : clampPlacement(initialPlacement(k, wins[k], i), innerW(), innerH(), narrowPolicy(wins[k]) === 'maximized' ? { w: 0, h: 0 } : null);
       });
-      if (!st.top) st.top = st.open.filter(function (k) { return !st.min[k]; }).pop() || null;
+      if (!st.top) st.top = (named && Array.isArray(named.zOrder) ? stackOf(st).filter(function (k) { return !isHidden(st, k); }) : st.open.filter(function (k) { return !st.min[k]; })).pop() || null;
       normalizeDocks(st);
       if (!named && defaults.length) bare = windowParams(st).join('&');
+      finishSync();
       commit(st, push);
-    });
+      /* Listener commands act on the committed restore, rather than causing
+         a second adoption from the arrangement that preceded it. */
+      staged.forEach(function (k) { if (wins[k] === loaded[k] && loaded[k].isConnected) announceOpen(loaded[k]); });
+      initializeExposure();
+      return { status: 'restored' };
+    }).finally(finishSync);
   }
 
   /* === Dragging, resizing and snapping =================================== */
@@ -4174,6 +4776,7 @@
       }
       cur = clampPlacement({ mode: 'floating', x: base.x + dx, y: base.y + dy, w: base.w, h: base.h, s: base.s }, r.width, r.height, min);
       el.style.transform = 'translate(' + (cur.x - base.x) * r.width + 'px, ' + (cur.y - base.y) * r.height + 'px)';
+      exposureTranslations.set(el, el.style.transform);
       dockDrop = sized ? null : dockDropAt(key, lastX, lastY);
       showDockDrop(dockDrop);
       var s = sized ? null : snapAt(lastX, lastY, r, outer);
@@ -4205,13 +4808,14 @@
       showDockDrop(null);
       el.classList.remove('win-moving');
       el.style.transform = '';
+      exposureTranslations.delete(el);
       if (ev.type === 'policy') {
         if (moved) {
           suppressClick = true;
           function releaseClick() {
             document.removeEventListener('pointerup', releaseClick, true);
             document.removeEventListener('pointercancel', releaseClick, true);
-            setTimeout(function () { suppressClick = false; }, 0);
+            later(function () { suppressClick = false; }, 0);
           }
           document.addEventListener('pointerup', releaseClick, true);
           document.addEventListener('pointercancel', releaseClick, true);
@@ -4222,7 +4826,7 @@
       if (!moved) return;
       /* The click that follows a drag must not follow the title link. */
       suppressClick = true;
-      setTimeout(function () { suppressClick = false; }, 0);
+      later(function () { suppressClick = false; }, 0);
       var st = raised(state, key);
       if (ev.type === 'escape' || (ev.type === 'pointercancel' && (outline || layer.hasAttribute('data-win-dock-splits')))) {
         if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
@@ -4375,10 +4979,229 @@
      More button after it, whose menu lists them. The button of the window
      in front always stays. Nothing scrolls. */
   var taskbarDrag = null, taskbarArrangement = null, taskbarLive = null;
+  /* Persistent destinations have their own identity and host-owned preferences.
+     Open-window order and URL state retain their existing contracts. */
+  function pinToken(id) { return 'pin:' + id; }
+  function destinationOf(key) {
+    var id = wins[key] && wins[key].getAttribute('data-win-destination');
+    if (!wins[key] || wins[key].getAttribute('data-win-pinnable') === 'false') return null;
+    var provider = wins[key].getAttribute('data-win-destination-provider');
+    if (provider === 'pudl-site-menus' || taskbarReferences.get(id) === 'pudl-site-menus') return null;
+    if (provider && KEY_RE.test(id || '') && KEY_RE.test(provider) && !rememberDestination(id, provider)) return null;
+    return taskbarDestinations.has(id) && taskbarDestinations.get(id).kind !== 'menu' ? id : null;
+  }
+  function pinMembers(id, dock) {
+    return (dock ? taskbarProjection(dock) : taskbarKeys(state)).filter(function (k) { return destinationOf(k) === id; });
+  }
+  function taskbarItems(st) {
+    if (!taskbarPins.length) return taskbarKeys(st);
+    var roots = taskbarKeys(st).filter(function (k) { return taskbarPins.indexOf(destinationOf(k)) < 0; });
+    var live = taskbarPins.map(pinToken).concat(roots);
+    var ordered = taskbarSlots.concat(live).filter(function (id, i, all) { return live.indexOf(id) >= 0 && all.indexOf(id) === i; });
+    return ordered.filter(function (id) { return id.indexOf('pin:') === 0; }).concat(ordered.filter(function (id) { return id.indexOf('pin:') !== 0; }));
+  }
+  function taskbarPreferences() {
+    var value = { pins: taskbarPins.slice(), order: taskbarItems(state) };
+    var references = taskbarPins.filter(function (id) { return taskbarReferences.has(id); }).map(function (id) { return { id: id, provider: taskbarReferences.get(id) }; });
+    if (Array.from(taskbarProviders.keys()).some(function (id) { return id !== 'pudl-site-menus'; }) || references.length) value.references = references;
+    return value;
+  }
+  function taskbarChanged(reason) {
+    layer.dispatchEvent(new CustomEvent('pudl:taskbar-change', { bubbles: true, detail: Object.assign({ reason: reason }, taskbarPreferences()) }));
+  }
+  function refreshTaskbar() {
+    if (taskbarDrag) taskbarDrag.cancel();
+    renderDocks(); fitBarsSoon();
+    if (taskbarArrangement) taskbarArrangement.refresh();
+  }
+  function taskbarDescriptor(d) {
+    if (!d || typeof d.id !== 'string' || !KEY_RE.test(d.id) || typeof d.label !== 'string' || !d.label.trim()) throw new Error('Invalid taskbar destination');
+    ['href', 'icon'].forEach(function (field) {
+      if (d[field] != null && (typeof d[field] !== 'string' || !/^(https?:)$/.test(new URL(d[field], document.baseURI).protocol))) throw new Error('Invalid taskbar ' + field);
+    });
+    var kind = d.kind === undefined ? (d.href ? 'link' : 'applet') : d.kind;
+    if (['applet', 'page', 'link', 'menu'].indexOf(kind) < 0 || (kind === 'link' && !d.href) || (kind === 'menu' && (typeof d.menu !== 'string' || !d.menu))) throw new Error('Invalid taskbar destination kind');
+    return { id: d.id, label: d.label, kind: kind, identityKind: identityKind(d.identityKind), menu: kind === 'menu' ? d.menu : '', glyph: /^[a-z][a-z0-9-]*$/.test(d.glyph || '') ? d.glyph : 'window', href: d.href || '', icon: d.icon || '', command: d.command === true, disabled: !!d.disabled, pinnable: d.pinnable !== false, newWindow: d.newWindow === true, newWindowDisabled: !!d.newWindowDisabled };
+  }
+  function resolveSiteMenu(request) {
+    var api = window.pudlMenubar, destination = api && api.siteMenuDestination && api.siteMenuDestination(request.id);
+    return destination ? { status: 'available', destination: destination } : { status: 'unavailable' };
+  }
+  function unresolvedDestination(id, status) {
+    return { id: id, label: text('taskbar-unavailable', 'Unavailable destination'), glyph: 'window', href: '', icon: '', disabled: true, pinnable: status !== 'excluded', status: status };
+  }
+  function rememberDestination(id, provider) {
+    if (taskbarReferences.has(id) && taskbarReferences.get(id) !== provider) return false;
+    if (!taskbarReferences.has(id) && taskbarDestinations.has(id)) return false;
+    taskbarReferences.set(id, provider);
+    if (!taskbarDestinations.has(id)) taskbarDestinations.set(id, unresolvedDestination(id, 'resolving'));
+    resolveDestination(id);
+    return true;
+  }
+  function resolveDestination(id) {
+    if (taskbarResolutions.has(id)) return taskbarResolutions.get(id).promise;
+    var providerId = taskbarReferences.get(id), provider = taskbarProviders.get(providerId);
+    if (!provider) { taskbarDestinations.set(id, unresolvedDestination(id, 'unavailable')); return Promise.resolve(); }
+    var request = { controller: new AbortController(), promise: null, scope: taskbarScope };
+    taskbarResolutions.set(id, request);
+    taskbarDestinations.set(id, unresolvedDestination(id, provider.pinnable === false ? 'excluded' : 'resolving'));
+    request.promise = Promise.resolve().then(function () {
+      if (request.controller.signal.aborted || provider.pinnable === false) return { status: 'excluded' };
+      return provider.resolve({ id: id, signal: request.controller.signal, scope: request.scope });
+    }).then(function (result) {
+      if (taskbarResolutions.get(id) !== request) return;
+      if (!result || ['available', 'unavailable', 'forbidden', 'excluded'].indexOf(result.status) < 0) throw new Error('Invalid destination resolution');
+      var d = unresolvedDestination(id, result.status);
+      if (result.status === 'available') {
+        d = taskbarDescriptor(result.destination);
+        if (d.kind === 'menu' && providerId !== 'pudl-site-menus') throw new Error('Reserved site-menu destination');
+        if (d.id !== id || (!d.href && !d.command && d.kind !== 'menu')) throw new Error('Destination requires matching identity and reopening metadata');
+        d.status = 'available';
+      }
+      taskbarDestinations.set(id, d);
+    }).catch(function (error) {
+      if (taskbarResolutions.get(id) !== request) return;
+      taskbarDestinations.set(id, unresolvedDestination(id, 'failed'));
+      layer.dispatchEvent(new CustomEvent('pudl:taskbar-resolution-error', { bubbles: true, detail: { id: id, provider: providerId, error: error } }));
+    }).then(function () { if (taskbarResolutions.get(id) === request) refreshTaskbar(); });
+    return request.promise;
+  }
+  function refreshTaskbarDestinations(options) {
+    options = options || {};
+    var work = [];
+    taskbarReferences.forEach(function (provider, id) {
+      if ((options.provider && options.provider !== provider) || (options.ids && options.ids.indexOf(id) < 0)) return;
+      var old = taskbarResolutions.get(id); if (old) old.controller.abort();
+      taskbarResolutions.delete(id);
+      taskbarDestinations.set(id, unresolvedDestination(id, 'resolving'));
+      work.push(resolveDestination(id));
+    });
+    refreshTaskbar();
+    return Promise.all(work);
+  }
+  function configureTaskbar(options) {
+    if (!options || (options.destinations === undefined && options.providers === undefined) || (options.destinations !== undefined && !Array.isArray(options.destinations)) || (options.providers !== undefined && !Array.isArray(options.providers))) return false;
+    var next = new Map(), providers = new Map(), references = new Map(), valid = true;
+    providers.set('pudl-site-menus', { resolve: resolveSiteMenu, pinnable: true });
+    var scope = options.scope === undefined ? '' : options.scope;
+    if (typeof scope !== 'string') return false;
+    try {
+      (options.destinations || []).forEach(function (d) { var value = taskbarDescriptor(d); if (next.has(d.id) || d.id.indexOf('pudl-menu-') === 0 || value.kind === 'menu') throw new Error('Duplicate or reserved destination'); next.set(d.id, value); });
+      (options.providers || []).forEach(function (p) {
+        if (!p || typeof p.id !== 'string' || !KEY_RE.test(p.id) || providers.has(p.id) || typeof p.resolve !== 'function') throw new Error('Invalid destination provider');
+        providers.set(p.id, { resolve: p.resolve, pinnable: p.pinnable !== false });
+      });
+      var saved = options.references === undefined ? Array.from(taskbarReferences, function (pair) { return { id: pair[0], provider: pair[1] }; }) : options.references;
+      if (!Array.isArray(saved)) throw new Error('Invalid destination references');
+      saved.forEach(function (r) {
+        if (!r || typeof r.id !== 'string' || typeof r.provider !== 'string' || !KEY_RE.test(r.id) || !KEY_RE.test(r.provider) || next.has(r.id) || (references.has(r.id) && references.get(r.id) !== r.provider)) throw new Error('Conflicting destination reference');
+        if ((r.id.indexOf('pudl-menu-') === 0 && r.provider !== 'pudl-site-menus') || (r.provider === 'pudl-site-menus' && !/^pudl-menu-(?:[a-f0-9]{4})+$/.test(r.id))) throw new Error('Invalid site-menu reference');
+        references.set(r.id, r.provider);
+      });
+      Object.keys(wins).forEach(function (key) {
+        var el = wins[key], id = el.getAttribute('data-win-destination'), provider = el.getAttribute('data-win-destination-provider');
+        if (!provider || el.getAttribute('data-win-pinnable') === 'false') return;
+        if (!KEY_RE.test(id || '') || !KEY_RE.test(provider) || next.has(id) || (references.has(id) && references.get(id) !== provider)) throw new Error('Conflicting window destination');
+        references.set(id, provider);
+      });
+    } catch (_) { valid = false; }
+    var pins = options.pins === undefined ? taskbarPins : options.pins, order = options.order === undefined ? taskbarSlots : options.order;
+    if (!valid || !Array.isArray(pins) || !Array.isArray(order)) return false;
+    pins.forEach(function (id) { if (typeof id === 'string' && /^pudl-menu-(?:[a-f0-9]{4})+$/.test(id)) references.set(id, 'pudl-site-menus'); });
+    pins = pins.filter(function (id, i) { return ((next.has(id) && next.get(id).pinnable) || references.has(id)) && pins.indexOf(id) === i; });
+    var roots = taskbarKeys(state);
+    order = order.filter(function (id, i) { return typeof id === 'string' && order.indexOf(id) === i && (roots.indexOf(id) >= 0 || pins.some(function (pin) { return pinToken(pin) === id; })); });
+    var sameProviders = providers.size === taskbarProviders.size && Array.from(providers).every(function (pair) { var old = taskbarProviders.get(pair[0]); return old && old.resolve === pair[1].resolve && old.pinnable === pair[1].pinnable; });
+    var staticOld = Array.from(taskbarDestinations).filter(function (pair) { return !taskbarReferences.has(pair[0]); });
+    if (scope === taskbarScope && sameProviders && JSON.stringify(Array.from(next)) === JSON.stringify(staticOld) && JSON.stringify(Array.from(references)) === JSON.stringify(Array.from(taskbarReferences)) && JSON.stringify(pins) === JSON.stringify(taskbarPins) && JSON.stringify(order) === JSON.stringify(taskbarSlots)) return false;
+    taskbarResolutions.forEach(function (request) { request.controller.abort(); }); taskbarResolutions.clear();
+    taskbarScope = scope; taskbarProviders = providers; taskbarReferences = references; taskbarDestinations = next; taskbarPins = pins.slice(); taskbarSlots = order.slice();
+    references.forEach(function (_, id) { taskbarDestinations.set(id, unresolvedDestination(id, 'resolving')); resolveDestination(id); });
+    refreshTaskbar(); return true;
+  }
+  function pinTaskbar(id, pinned) {
+    var d = taskbarDestinations.get(id);
+    if (!d || (pinned !== undefined && typeof pinned !== 'boolean')) return false;
+    if (taskbarPins.indexOf(id) < 0 && (!d.pinnable || (d.status && d.status !== 'available'))) return false;
+    var was = taskbarPins.indexOf(id) >= 0, want = pinned === undefined ? !was : pinned;
+    if (was === want) return false;
+    var order = taskbarItems(state), members = pinMembers(id), at = order.findIndex(function (key) { return members.indexOf(key) >= 0; });
+    if (want) {
+      taskbarPins.push(id);
+      order = order.filter(function (key) { return members.indexOf(key) < 0; });
+      order.splice(at < 0 ? order.length : at, 0, pinToken(id));
+    } else {
+      taskbarPins.splice(taskbarPins.indexOf(id), 1);
+      var index = order.indexOf(pinToken(id)); order.splice(index, 1);
+      order.splice.apply(order, [index, 0].concat(members));
+    }
+    taskbarSlots = order;
+    var st = copy(state); st.taskbarOrder = order.filter(function (key) { return key.indexOf('pin:') !== 0; });
+    commit(st, false); taskbarChanged(want ? 'pin' : 'unpin'); return true;
+  }
+  function destinationCommands(id) {
+    var d = taskbarDestinations.get(id);
+    if (!d) return [];
+    var rows = [], pinned = taskbarPins.indexOf(id) >= 0;
+    if (d.newWindow) rows.push({ id: 'taskbar-new', label: text('taskbar-new', 'New window'), glyph: 'window', disabled: d.disabled || d.newWindowDisabled || taskbarPending.has(id), run: function () { activateDestination(id, document.activeElement, 'new'); } });
+    if (d.pinnable || pinned) rows.push({ disabled: !pinned && !!d.status && d.status !== 'available', id: pinned ? 'taskbar-unpin' : 'taskbar-pin', label: pinned ? text('taskbar-unpin', 'Unpin from taskbar') : d.status === 'resolving' ? text('taskbar-resolving', 'Resolving destination') : text('taskbar-pin', 'Pin to taskbar'), glyph: 'pin', run: function () { pinTaskbar(id, !pinned); } });
+    return rows;
+  }
+  function destinationRowCommands(row) {
+    if (row.getAttribute('data-win-pinnable') === 'false') return [];
+    var id = row.getAttribute('data-win-pin-target'), provider = row.getAttribute('data-win-destination-provider');
+    if (provider && (!KEY_RE.test(id || '') || !KEY_RE.test(provider) || !rememberDestination(id, provider))) return [];
+    return destinationCommands(id);
+  }
+  function taskbarCommandGroups(groups) {
+    var rows = [];
+    groups.forEach(function (part) {
+      if (!part.length) return;
+      if (rows.length) rows.push('-');
+      rows = rows.concat(part);
+    });
+    return rows;
+  }
+  function taskbarOrderGroup(dock, entry, internal) {
+    return taskbarReorderEnabled() && dock ? [{ id: 'taskbar-order', label: text('taskbar-order', 'Taskbar order'), items: internal ? internalOrderCommands(dock, entry, internal) : taskbarOrderCommands(dock, entry) }] : [];
+  }
+  function taskbarWindowCommands(key, order) {
+    var all = menuCommands(key);
+    function taskbar(c) { return c.id && c.id.indexOf('taskbar-') === 0; }
+    return taskbarCommandGroups([(order || []).concat(all.filter(taskbar)),
+      all.filter(function (c) { return !taskbar(c) && !c.items && c.id !== 'close'; }),
+      all.filter(function (c) { return c.items; }), contentCommands(wins[key], key),
+      all.filter(function (c) { return c.id === 'close'; })]);
+  }
+  /* Hosts register asynchronous command work during synchronous event dispatch.
+     Native links keep their browser navigation and user activation. */
+  function activateDestination(id, opener, action) {
+    var d = taskbarDestinations.get(id);
+    if (!d || d.disabled || taskbarPending.has(id) || (action === 'new' && (!d.newWindow || d.newWindowDisabled))) return false;
+    if (d.kind === 'menu') { if (window.pudlMenubar && window.pudlMenubar.toggleSiteMenu) window.pudlMenubar.toggleSiteMenu(d.menu, opener); return false; }
+    var work = [], accepting = true;
+    var detail = { id: id, opener: opener, action: action, waitUntil: function (promise) {
+      if (!accepting || (d.href && action === 'open')) throw new Error('waitUntil requires synchronous command activation');
+      work.push(Promise.resolve(promise));
+    } };
+    var marker = {};
+    taskbarPending.set(id, marker);
+    var navigate = layer.dispatchEvent(new CustomEvent('pudl:taskbar-activate', { bubbles: true, cancelable: true, detail: detail }));
+    accepting = false;
+    if (!work.length) { taskbarPending.delete(id); refreshTaskbar(); return navigate; }
+    refreshTaskbar();
+    Promise.allSettled(work).then(function (results) {
+      if (taskbarPending.get(id) !== marker) return;
+      taskbarPending.delete(id); refreshTaskbar();
+      var failed = results.find(function (result) { return result.status === 'rejected'; });
+      layer.dispatchEvent(new CustomEvent('pudl:taskbar-activation-end', { bubbles: true, detail: { id: id, action: action, status: failed ? 'failed' : 'completed', error: failed ? failed.reason : null } }));
+    });
+    return false;
+  }
   function taskbarReorderEnabled() { return !!layer && layer.hasAttribute('data-win-taskbar-reorder'); }
   function taskbarKeys(st) {
-    var roots = st.open.filter(function (k) { return !parentOf(st, k); });
-    return (st.taskbarOrder || []).concat(roots).filter(function (k, i, all) { return roots.indexOf(k) >= 0 && all.indexOf(k) === i; });
+    var open = new Set(st.open), roots = new Set(st.open.filter(function (k) { return !parentOf(st, k, open); })), seen = new Set();
+    return (st.taskbarOrder || []).concat(Array.from(roots)).filter(function (k) { if (!roots.has(k) || seen.has(k)) return false; seen.add(k); return true; });
   }
   function taskbarProjection(dock) {
     return taskbarKeys(state).filter(function (k) { return !dock.hasAttribute('data-win-dock-omit-docked') || !shownEdge(state, k); });
@@ -4391,15 +5214,24 @@
     return value && KEY_RE.test(value) ? value : null;
   }
   function groupMembers(key, dock) {
-    if (typeof key !== 'string' || !KEY_RE.test(key) || (arguments.length > 1 && !validGroupDock(dock))) return [];
+    if (typeof key !== 'string' || (arguments.length > 1 && !validGroupDock(dock))) return [];
+    if (key.indexOf('pin:') === 0) return pinMembers(key.slice(4), dock);
+    if (!KEY_RE.test(key)) return [];
     return (arguments.length > 1 ? taskbarProjection(dock) : taskbarKeys(state)).filter(function (k) { return groupKey(k) === key; });
   }
   function stackEntries(dock, order) {
-    var keys = (order || taskbarKeys(state)).filter(function (k) { return !dock.hasAttribute('data-win-dock-omit-docked') || !shownEdge(state, k); });
+    var bar = !!dock.closest('.win-bar');
+    var items = bar ? (order || taskbarItems(state)) : (order || taskbarKeys(state));
+    var keys = items.filter(function (k) { return k.indexOf('pin:') !== 0 && (!dock.hasAttribute('data-win-dock-omit-docked') || !shownEdge(state, k)); });
     var mode = layer.getAttribute('data-win-taskbar-stacks');
-    if (mode !== 'full' || !dock.parentElement.matches('.win-bar')) dock.__stackFull = false;
+    if (mode !== 'full' || !dock.closest('.win-bar')) dock.__stackFull = false;
     var enabled = mode === 'always' || (mode === 'full' && dock.__stackFull), expanded = mode === 'always' ? layer.getAttribute('data-win-group-open') : null, seen = new Set();
-    return keys.reduce(function (entries, k) {
+    return items.reduce(function (entries, k) {
+      if (bar && k.indexOf('pin:') === 0 && taskbarPins.indexOf(k.slice(4)) >= 0) {
+        var id = k.slice(4), members = pinMembers(id, dock);
+        entries.push({ id: k, pin: id, group: members.length > 1 ? k : null, keys: members }); return entries;
+      }
+      if (keys.indexOf(k) < 0) return entries;
       var group = enabled && groupKey(k), members = group && group !== expanded ? keys.filter(function (m) { return groupKey(m) === group; }) : [k];
       var stacked = members.length > 1, id = stacked ? 'group:' + group : k;
       if (!seen.has(id)) { seen.add(id); entries.push({ id: id, group: stacked ? group : null, keys: members }); }
@@ -4415,7 +5247,8 @@
     window.pudlMenu.updateContext(rows, context.owner);
     if (!rows.length && ownedFocus && context.dock) recoverStackFocus(context.dock, context.group || '', null);
   }
-  function stackMetadata(group) {
+  function stackMetadata(group, represented) {
+    if (group.indexOf('pin:') === 0 && taskbarDestinations.has(group.slice(4))) return taskbarDestinations.get(group.slice(4));
     var members = groupMembers(group), leader = wins[members[0]];
     var label = leader && leader.getAttribute('data-win-group-label') || group;
     var glyph = leader && leader.getAttribute('data-win-group-glyph') || 'window';
@@ -4427,7 +5260,9 @@
         if (!stackWarnings.has(warning)) { stackWarnings.add(warning); console.warn('pudl-windows: conflicting group metadata', group, k); }
       }
     });
-    return { label: label, glyph: glyph };
+    var identities = represented || members, identity = identities.length ? identityOf(identities[0]) : '';
+    if (!identities.every(function (key) { return identityOf(key) === identity; })) identity = '';
+    return { label: label, glyph: glyph, identityKind: identity };
   }
   function stackText(name, fallback, values) {
     return text(name, fallback).replace(/\{([a-z]+)\}/g, function (token, key) {
@@ -4435,16 +5270,25 @@
     });
   }
   function stackMark(button, entry) {
-    var meta = stackMetadata(entry.group), count = 0, execution = stackState(entry.keys);
+    var meta = stackMetadata(entry.group, entry.keys), count = 0, execution = stackState(entry.keys);
+    var neutral = 0n, labels = new Set();
+    entry.keys.forEach(function (k) { var n = neutralCount(wins[k]); if (n) { neutral += BigInt(n); labels.add((wins[k].getAttribute('data-win-count-label') || '').trim()); } });
     entry.keys.forEach(function (k) { var n = Number(wins[k].getAttribute('data-win-attention')); if (Number.isSafeInteger(n) && n > 0) count += n; });
-    if (!button.firstChild) button.innerHTML = '<span class="glyph win-item-glyph" aria-hidden="true"></span><span class="win-item-title"></span><span class="win-stack-count" aria-hidden="true"></span><span class="badge warn win-item-attention" aria-hidden="true"></span><span class="win-item-state"><span class="win-state win-item-running"></span></span>';
-    styleProp(button.firstChild, '--glyph', 'var(--glyph-' + meta.glyph + ', var(--glyph-window))');
+    if (!button.firstChild) button.innerHTML = '<span class="glyph win-item-glyph" aria-hidden="true"></span><span class="win-item-title"></span><span class="win-stack-count" aria-hidden="true"></span><span class="badge warn win-item-attention" aria-hidden="true"></span><span class="win-item-state"><span class="win-state win-item-running"></span></span><span class="win-stack-edges" aria-hidden="true"></span>';
+    if (entry.keys.length > 1) setAttr(button, 'data-win-stack-depth', String(Math.min(2, entry.keys.length - 1)));
+    else button.removeAttribute('data-win-stack-depth');
+    styleProp(button.querySelector('.win-item-glyph'), '--glyph', 'var(--glyph-' + meta.glyph + ', var(--glyph-window))');
+    destinationPicture(button, meta);
     setText(button.querySelector('.win-item-title'), meta.label);
     setText(button.querySelector('.win-stack-count'), String(entry.keys.length));
     var badge = button.querySelector('.win-item-attention'); setText(badge, String(count)); setHidden(badge, !count);
+    var neutralBadge = button.querySelector('.win-item-count');
+    if (!neutralBadge) { neutralBadge = document.createElement('span'); neutralBadge.className = 'badge win-item-count'; neutralBadge.setAttribute('aria-hidden', 'true'); badge.after(neutralBadge); }
+    setText(neutralBadge, neutral ? String(neutral) : ''); setHidden(neutralBadge, !neutral);
     paintState(button.querySelector('.win-item-running'), execution);
     var name = stackText('stack-name', '{label}, {n} windows', { label: meta.label, n: entry.keys.length });
     if (count) name += stackText('stack-attention', ', {attention} needing attention', { attention: count });
+    if (neutral) name += ', ' + countPhrase(neutral, labels.size === 1 ? Array.from(labels)[0] : '');
     if (execution) name += ', ' + execution.label;
     setAttr(button, 'aria-label', name);
     setAttr(button, 'title', button.getAttribute('aria-label'));
@@ -4471,6 +5315,7 @@
   }
   function activateStackRow(key) {
     if (!wins[key] || state.open.indexOf(key) < 0) return;
+    windowChoice++;
     if (stackPopup) stackPopup.close(false);
     var st = raised(state, frontOf(state, key)); commit(st, false); if (st.top) focusWindow(st.top);
   }
@@ -4483,6 +5328,7 @@
     if (target) target.focus({ preventScroll: true });
   }
   function openStack(button, mode, keyboard) {
+    if (button.getAttribute('aria-disabled') === 'true') return;
     /* A delayed hover must not place a manual popover above an open menu. */
     if (mode === 'preview' && document.querySelector('.menu-panel:popover-open')) return;
     var dock = button.parentElement, group = button.getAttribute('data-win-stack');
@@ -4605,24 +5451,25 @@
     if (!taskbarLive) { taskbarLive = document.createElement('div'); taskbarLive.className = 'visually-hidden'; taskbarLive.setAttribute('role', 'status'); document.body.appendChild(taskbarLive); }
     taskbarLive.textContent = stackText(preview ? 'taskbar-preview-moved' : 'taskbar-moved', preview ? 'Preview places {title} at position {position} of {count}.' : '{title} moved to position {position} of {count}.', { title: entryTitle(key), position: order.indexOf(key) + 1, count: order.length });
   }
-  function entryId(node) { return node.hasAttribute('data-win-stack') ? 'group:' + node.getAttribute('data-win-stack') : node.getAttribute('data-win-tab'); }
-  function entryTitle(id) { return id && id.indexOf('group:') === 0 ? stackMetadata(id.slice(6)).label : fullTitle(id); }
+  function entryId(node) { return node.hasAttribute('data-win-pin') ? pinToken(node.getAttribute('data-win-pin')) : node.hasAttribute('data-win-stack') ? 'group:' + node.getAttribute('data-win-stack') : node.getAttribute('data-win-tab'); }
+  function entryTitle(id) { return id && id.indexOf('pin:') === 0 ? (taskbarDestinations.get(id.slice(4)) || {}).label || id : id && id.indexOf('group:') === 0 ? stackMetadata(id.slice(6)).label : fullTitle(id); }
   function entryOrder(dock, order) { return stackEntries(dock, order).map(function (entry) { return entry.id; }); }
   function movedEntryOrder(dock, order, id, destination) {
     var field = Object.keys(destination)[0], target = destination[field], entries = stackEntries(dock, order);
     var from = entries.find(function (e) { return e.id === id; }), to = entries.find(function (e) { return e.id === target; });
     if (!from || !to || from === to || ['before', 'after'].indexOf(field) < 0) return order;
+    if (!!from.pin !== !!to.pin) return order;
     var display = entries.map(function (e) { return e.id; }), after = display.filter(function (k) { return k !== id; });
     after.splice(after.indexOf(target) + (field === 'after' ? 1 : 0), 0, id);
     if (after.join(',') === display.join(',')) return order;
-    var members = from.group ? order.filter(function (k) { return groupKey(k) === from.group; }) : from.keys;
-    var targets = to.group ? order.filter(function (k) { return groupKey(k) === to.group; }) : to.keys;
+    var members = from.pin ? [from.id] : from.group ? order.filter(function (k) { return groupKey(k) === from.group; }) : from.keys;
+    var targets = to.pin ? [to.id] : to.group ? order.filter(function (k) { return groupKey(k) === to.group; }) : to.keys;
     var result = order.filter(function (k) { return members.indexOf(k) < 0; });
     var at = field === 'before' ? result.indexOf(targets[0]) : result.indexOf(targets[targets.length - 1]) + 1;
     result.splice.apply(result, [at, 0].concat(members)); return result;
   }
   function reorderEntry(dock, id, destination) {
-    return setTaskbarOrder(movedEntryOrder(dock, taskbarKeys(state), id, destination), id, dock);
+    return setTaskbarOrder(movedEntryOrder(dock, taskbarItems(state), id, destination), id, dock);
   }
   function internalOrderCommands(dock, key, group) {
     return ['earlier', 'later', 'first', 'last'].map(function (kind, n) {
@@ -4646,13 +5493,22 @@
   }
   function setTaskbarOrder(order, key, dock) {
     if (!taskbarReorderEnabled()) return false;
-    var before = taskbarKeys(state), st = copy(state);
-    st.taskbarOrder = order;
+    order = order.filter(function (id) { return id.indexOf('pin:') === 0; }).concat(order.filter(function (id) { return id.indexOf('pin:') !== 0; }));
+    var before = taskbarKeys(state), previous = taskbarItems(state), st = copy(state);
+    var slotsChanged = order.some(function (k) { return k.indexOf('pin:') === 0; }) && order.join(',') !== previous.join(',');
+    if (slotsChanged) taskbarSlots = order.slice();
+    else if (taskbarPins.length && !order.some(function (k) { return k.indexOf('pin:') === 0; })) {
+      var unpinned = order.filter(function (k) { return taskbarPins.indexOf(destinationOf(k)) < 0; }), index = 0;
+      taskbarSlots = previous.map(function (k) { return k.indexOf('pin:') === 0 ? k : unpinned[index++]; }).filter(Boolean);
+      slotsChanged = taskbarSlots.join(',') !== previous.join(',');
+    }
+    st.taskbarOrder = order.filter(function (k) { return k.indexOf('pin:') !== 0; });
     st.taskbarOrder = taskbarKeys(st);
-    if (st.taskbarOrder.join(',') === before.join(',')) return false;
-    var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack])');
+    if (st.taskbarOrder.join(',') === before.join(',') && !slotsChanged) return false;
+    var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack], [data-win-pin])');
     var focusedDock = focused && focused.parentElement, focusedKey = focused && entryId(focused);
-    commit(st, true);
+    commit(st, !slotsChanged);
+    if (slotsChanged) taskbarChanged('order');
     if (dock) focusTaskbar(dock, key);
     else if (focusedDock) focusTaskbar(focusedDock, focusedKey);
     if (key) announceTaskbar(key, dock ? entryOrder(dock) : taskbarKeys(state));
@@ -4664,6 +5520,7 @@
     if (fields.length !== 1 || ['before', 'after', 'edge'].indexOf(fields[0]) < 0) return false;
     var order = taskbarKeys(state), at = order.indexOf(key), field = fields[0], target = destination[field];
     if (at < 0 || (field === 'edge' ? ['start', 'end'].indexOf(target) < 0 : target === key || order.indexOf(target) < 0)) return false;
+    if (field !== 'edge' && (key.indexOf('pin:') === 0) !== (target.indexOf('pin:') === 0)) return false;
     order.splice(at, 1);
     var index = field === 'edge' ? (target === 'start' ? 0 : order.length) : order.indexOf(target) + (field === 'after' ? 1 : 0);
     order.splice(index, 0, key);
@@ -4671,14 +5528,14 @@
   }
   function taskbarOrderCommands(dock, key) {
     function move(kind) {
-      var list = entryOrder(dock), i = list.indexOf(key);
+      var list = entryOrder(dock).filter(function (id) { return (id.indexOf('pin:') === 0) === (key.indexOf('pin:') === 0); }), i = list.indexOf(key);
       if (i < 0) return;
       var other = kind === 'first' ? list[0] : kind === 'last' ? list[list.length - 1] : list[i + (kind === 'earlier' ? -1 : 1)];
       if (!other || other === key) return;
       var destination = {}; destination[kind === 'earlier' || kind === 'first' ? 'before' : 'after'] = other;
       reorderEntry(dock, key, destination);
     }
-    var list = entryOrder(dock), index = list.indexOf(key);
+    var list = entryOrder(dock).filter(function (id) { return (id.indexOf('pin:') === 0) === (key.indexOf('pin:') === 0); }), index = list.indexOf(key);
     return [
       { label: text('taskbar-earlier', 'Move earlier'), disabled: index <= 0, run: function () { move('earlier'); } },
       { label: text('taskbar-later', 'Move later'), disabled: index < 0 || index === list.length - 1, run: function () { move('later'); } },
@@ -4690,7 +5547,8 @@
   function arrangeTaskbar(dock, selected) {
     if (!taskbarReorderEnabled() || !dock || !dock.closest('.win-bar') || !dock.isConnected) return false;
     if (taskbarArrangement) taskbarArrangement.close();
-    var anchor = dock.closest('.win-bar').querySelector('.win-bar-arrange');
+    var bar = dock.closest('.win-bar');
+    var anchor = Array.from(bar.querySelectorAll('.win-bar-arrange,.win-bar-windows')).find(function (n) { return n.getClientRects().length; });
     if (!anchor) return false;
     var panel = document.createElement('div'); panel.className = 'popover win-taskbar-arrangement'; panel.id = 'pudl-taskbar-arrangement';
     panel.setAttribute('popover', 'auto'); panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', text('taskbar-arrange', 'Arrange taskbar'));
@@ -4707,24 +5565,25 @@
       var icon = document.createElement('span'); icon.className = 'glyph'; icon.setAttribute('aria-hidden', 'true'); icon.style.setProperty('--glyph', 'var(--glyph-' + glyph + ')');
       var words = document.createElement('span'); words.className = 'toolbar-words'; words.textContent = label; button.append(icon, words); return button;
     }
-    var draft = taskbarKeys(state), moves = [], disposed = false, renamedSelection = null;
+    var draft = taskbarItems(state), moves = [], disposed = false, renamedSelection = null;
     function shownDraft() { return entryOrder(dock, draft); }
     function draw() {
       if (disposed) return;
-      var value = renamedSelection || list.value || selected, live = taskbarKeys(state);
+      var value = renamedSelection || list.value || selected, live = taskbarItems(state);
       renamedSelection = null;
       draft = draft.filter(function (k) { return live.indexOf(k) >= 0; });
       live.forEach(function (k) { if (draft.indexOf(k) < 0) draft.push(k); });
       var shown = shownDraft(); list.textContent = '';
       shown.forEach(function (k) { var option = document.createElement('option'); option.value = k; option.textContent = entryTitle(k); list.appendChild(option); });
       if (shown.indexOf(value) >= 0) list.value = value; else if (shown.length) list.selectedIndex = 0;
-      var i = shown.indexOf(list.value);
-      moves.forEach(function (b, n) { b.disabled = i < 0 || (n === 0 || n === 2 ? i === 0 : i === shown.length - 1); });
+      var section = shown.filter(function (id) { return (id.indexOf('pin:') === 0) === (list.value.indexOf('pin:') === 0); }), i = section.indexOf(list.value);
+      moves.forEach(function (b, n) { b.disabled = i < 0 || (n === 0 || n === 2 ? i === 0 : i === section.length - 1); });
+      if (pinButton) pinSelection();
     }
     ['earlier', 'later', 'first', 'last'].forEach(function (kind, n) {
       var b = actionButton(text('taskbar-' + kind, ['Move earlier', 'Move later', 'Move to beginning', 'Move to end'][n]), ['arrow-up', 'arrow-down', 'sort-up', 'sort-down'][n]);
       b.addEventListener('click', function () {
-        var shown = shownDraft(), key = list.value, i = shown.indexOf(key);
+        var key = list.value, shown = shownDraft().filter(function (id) { return (id.indexOf('pin:') === 0) === (key.indexOf('pin:') === 0); }), i = shown.indexOf(key);
         var target = kind === 'first' ? shown[0] : kind === 'last' ? shown[shown.length - 1] : shown[i + (kind === 'earlier' ? -1 : 1)];
         if (!target || target === key) return;
         var destination = {}; destination[kind === 'later' || kind === 'last' ? 'after' : 'before'] = target;
@@ -4732,12 +5591,25 @@
         draw(); list.focus(); announceTaskbar(key, shownDraft(), true);
       }); moves.push(b); moveGroup.appendChild(b);
     });
-    list.addEventListener('change', draw);
+    var pinButton = actionButton(text('taskbar-pin', 'Pin to taskbar'), 'pin');
+    function pinSelection() {
+      var id = list.value.indexOf('pin:') === 0 ? list.value.slice(4) : destinationOf(list.value), d = taskbarDestinations.get(id);
+      pinButton.disabled = !d || !d.pinnable;
+      var label = stackText('taskbar-pin-button', 'Pin {title} to taskbar', { title: d ? d.label : text('taskbar-destination', 'destination') });
+      setAttr(pinButton, 'aria-pressed', taskbarPins.indexOf(id) >= 0 ? 'true' : 'false');
+      setAttr(pinButton, 'aria-label', label); setAttr(pinButton, 'title', label); setAttr(pinButton, 'data-tooltip', label);
+      setText(pinButton.querySelector('.toolbar-words'), text('taskbar-pin', 'Pin to taskbar'));
+    }
+    pinButton.addEventListener('click', function () { var id = list.value.indexOf('pin:') === 0 ? list.value.slice(4) : destinationOf(list.value); pinTaskbar(id); draw(); pinSelection(); });
+    moveGroup.appendChild(pinButton);
+    list.addEventListener('change', function () { draw(); pinSelection(); });
     function close() {
       if (disposed) return;
       var ownsFocus = panel.contains(document.activeElement) || document.activeElement === document.body;
       disposed = true;
       if (panel.matches(':popover-open')) panel.hidePopover();
+      if (anchor.getAttribute('popovertarget') === panel.id) anchor.removeAttribute('popovertarget');
+      anchor.setAttribute('aria-expanded', 'false');
       panel.remove(); taskbarArrangement = null; fitBarsSoon();
       if (ownsFocus && anchor.isConnected && anchor.getClientRects().length) anchor.focus({ preventScroll: true });
     }
@@ -4747,13 +5619,13 @@
     finishGroup.append(applyButton, cancel); panel.append(title, list, actions); document.body.appendChild(panel);
     taskbarArrangement = { dock: dock, refresh: draw, close: close, remap: function (from, to) { draft = draft.map(function (k) { return k === from ? to : k; }); if (list.value === from) renamedSelection = to; } };
     panel.addEventListener('toggle', function (e) { if (e.newState === 'closed') close(); });
-    draw(); panel.showPopover(); if (window.pudlToolbar) window.pudlToolbar.enhance(panel); return true;
+    draw(); pinSelection(); anchor.setAttribute('popovertarget', panel.id); anchor.setAttribute('aria-expanded', 'true'); panel.showPopover(); if (window.pudlToolbar) window.pudlToolbar.enhance(panel); return true;
   }
   function dragTaskbar(e) {
-    var tab = e.target.closest && e.target.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack])');
+    var tab = e.target.closest && e.target.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack], [data-win-pin])');
     if (!tab || !taskbarReorderEnabled() || e.button !== 0 || e.pointerType === 'touch' || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
     var dock = tab.parentElement, key = entryId(tab), start = e.clientX, id = e.pointerId;
-    var targets = Array.from(dock.children).filter(function (t) { return t !== tab && (t.hasAttribute('data-win-tab') || t.hasAttribute('data-win-stack')) && t.getClientRects().length; });
+    var targets = Array.from(dock.children).filter(function (t) { return t !== tab && (t.hasAttribute('data-win-tab') || t.hasAttribute('data-win-stack') || t.hasAttribute('data-win-pin')) && t.getClientRects().length; });
     if (!targets.length) return;
     var rtl = getComputedStyle(dock).direction === 'rtl', viewportWidth = innerWidth, viewportHeight = innerHeight;
     var moving = false, marker = null, destination = null, frame = 0, latest = null, ended = false;
@@ -4809,7 +5681,7 @@
      The inert probe shares the bar's parent, width and inherited styles, but
      is never a managed dock or an accessible interaction surface. */
   function fullStackMeasure(bar, dock) {
-    var probe = bar.cloneNode(true), copy = probe.children[Array.prototype.indexOf.call(bar.children, dock)];
+    var probe = bar.cloneNode(true), copy = probe.querySelectorAll('[data-win-dock]')[Array.prototype.indexOf.call(bar.querySelectorAll('[data-win-dock]'), dock)];
     probe.removeAttribute('id'); probe.setAttribute('aria-hidden', 'true'); probe.setAttribute('inert', '');
     probe.querySelectorAll('[id]').forEach(function (n) { n.removeAttribute('id'); });
     probe.querySelectorAll('[data-win-dock]').forEach(function (n) { n.removeAttribute('data-win-dock'); });
@@ -4823,8 +5695,19 @@
     probe.style.setProperty('box-sizing', 'border-box', 'important');
     probe.style.setProperty('width', bar.getBoundingClientRect().width + 'px', 'important');
     probe.style.setProperty('max-width', 'none', 'important');
-    probe.setAttribute('data-win-bar-compact', ''); copy.textContent = '';
-    var keys = taskbarProjection(dock), tabs = keys.map(function (k) {
+    var heading = copy.querySelector('.win-taskbar-heading'), divider = copy.querySelector('.win-taskbar-divider');
+    probe.removeAttribute('data-win-bar-priority'); probe.removeAttribute('data-win-actions-folded'); probe.removeAttribute('data-win-pins-collapsed');
+    probe.setAttribute('data-win-bar-compact', ''); probe.removeAttribute('data-win-bar-glyphs'); probe.removeAttribute('data-win-pins-folded'); copy.textContent = '';
+    if (heading) copy.appendChild(heading);
+    var represented = taskbarProjection(dock);
+    var keys = taskbarItems(state).filter(function (k) { return k.indexOf('pin:') === 0 || represented.indexOf(k) >= 0; });
+    var tabs = keys.map(function (k) {
+      if (k.indexOf('pin:') === 0) {
+        var original = Array.from(dock.children).find(function (el) { return entryId(el) === k; });
+        var pin = original ? original.cloneNode(true) : document.createElement('span');
+        pin.removeAttribute('id'); pin.removeAttribute('data-win-tab-over'); pin.removeAttribute('data-win-tab-squeeze'); pin.removeAttribute('data-win-tab-glyph'); copy.appendChild(pin); return pin;
+      }
+      if (divider && !copy.contains(divider)) copy.appendChild(divider);
       var a = document.createElement('a'); a.className = 'win-tab' + (state.min[k] ? ' minimized' : '');
       windowMark(a, k, fullTitle(k)); copy.appendChild(a); return a;
     });
@@ -4834,11 +5717,14 @@
       var widths = tabs.map(function (t) { return Math.ceil(t.getBoundingClientRect().width); });
       tabs.forEach(function (t, i) { t.style.setProperty('--win-tab-natural', widths[i] + 'px'); });
       copy.removeAttribute('data-win-dock-measure');
-      var style = getComputedStyle(copy), gap = parseFloat(style.columnGap) || 0;
+      var basis = getComputedStyle(copy).display === 'contents' ? copy.closest('[data-win-bar-items]') : copy;
+      var style = getComputedStyle(basis), gap = parseFloat(style.columnGap) || 0;
+      var fixed = (basis === copy ? [] : Array.from(basis.children).filter(function (n) { return n !== copy && n.getClientRects().length; })).concat(Array.from(copy.children).filter(function (n) { return tabs.indexOf(n) < 0 && n.getClientRects().length; }));
+      var fixedWidth = fixed.reduce(function (sum, n) { var cs = getComputedStyle(n); return sum + n.getBoundingClientRect().width + (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0); }, 0);
       var floors = widths.map(function (w) { return Math.min(120, w); });
-      var needed = floors.reduce(function (sum, w) { return sum + w; }, 0) + Math.max(0, keys.length - 1) * gap;
-      var room = copy.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
-      return { empty: !keys.length, over: copy.scrollWidth > copy.clientWidth + 1,
+      var needed = fixedWidth + floors.reduce(function (sum, w) { return sum + w; }, 0) + Math.max(0, keys.length + fixed.length - 1) * gap;
+      var room = basis.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+      return { empty: !keys.length, over: basis.scrollWidth > basis.clientWidth + 1,
         spare: room - needed, reserve: Math.max.apply(Math, [0].concat(floors)) + gap };
     } finally { probe.remove(); }
   }
@@ -4981,12 +5867,22 @@
   /* Folds and unfolds the area, deciding on reserved widths whether the
      window buttons, each at its floor, still fit beside it. Returns
      whether the bar must be compact. */
+  function barTabMeasure(region, dock, tabs, floors) {
+    var shown = tabs.filter(function (t) { return region.contains(t); });
+    var fixed = Array.from(region.children).filter(function (n) { return n.getClientRects().length && !shown.some(function (t) { return n === t || n.contains(t); }); });
+    if (region !== dock && getComputedStyle(dock).display === 'contents') fixed = fixed.concat(Array.from(dock.children).filter(function (n) { return n.getClientRects().length && shown.indexOf(n) < 0; }));
+    var style = getComputedStyle(region), gap = parseFloat(style.columnGap) || 0;
+    var need = fixed.reduce(function (sum, n) { var cs = getComputedStyle(n); return sum + n.getBoundingClientRect().width + (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0); }, 0);
+    need += shown.reduce(function (sum, t) { var w = parseFloat(t.style.getPropertyValue('--win-tab-natural')) || t.getBoundingClientRect().width; return sum + (floors && t.parentElement === dock ? Math.min(120, w) : w); }, 0);
+    need += Math.max(0, shown.length + fixed.length - 1) * gap;
+    return { need: need, room: region.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0) };
+  }
   function fitStatus(bar, dock, area, tabs) {
     var f = statusFoldItem(area), items = foldable(area);
     var mode = area.getAttribute('data-status-fold') === 'all' ? 'all' : 'items';
-    var style = getComputedStyle(dock), gap = parseFloat(style.columnGap) || 0;
-    var need = tabs.reduce(function (n, t) { var w = parseFloat(t.style.getPropertyValue('--win-tab-natural')) || t.getBoundingClientRect().width; return n + Math.min(120, w); }, 0) + Math.max(0, tabs.length - 1) * gap;
-    var room = dock.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0) + area.getBoundingClientRect().width;
+    var region = getComputedStyle(dock).display === 'contents' ? dock.closest('[data-win-bar-items]') : dock;
+    var measured = barTabMeasure(region, dock, tabs, true), need = measured.need;
+    var room = measured.room + area.getBoundingClientRect().width;
     var fits = function (folded, compact) { return need <= room - foldedWidth(bar, area, folded, compact) + 0.5; };
     var folded = [], compact = false;
     if (!fits([], false)) {
@@ -5024,15 +5920,19 @@
   }
 
   function fitBar(bar) {
-    var dock = bar.querySelector(':scope > [data-win-dock]');
+    var region = bar.querySelector(':scope > [data-win-bar-items]');
+    var dock = region ? region.querySelector('[data-win-dock]') : bar.querySelector(':scope > [data-win-dock]');
+    region = region || dock;
     if (taskbarDrag && taskbarDrag.dock === dock) return;
     var arrange = bar.querySelector(':scope > .win-bar-arrange');
     if (taskbarReorderEnabled() && dock && !arrange) {
       arrange = document.createElement('button'); arrange.type = 'button'; arrange.className = 'icon-btn win-bar-arrange';
       arrange.setAttribute('aria-label', text('taskbar-arrange', 'Arrange taskbar')); arrange.title = text('taskbar-arrange', 'Arrange taskbar'); arrange.setAttribute('data-tooltip', arrange.title);
-      arrange.addEventListener('click', function () { arrangeTaskbar(dock); }); dock.insertAdjacentElement('afterend', arrange);
+      arrange.setAttribute('aria-haspopup', 'dialog'); arrange.setAttribute('aria-expanded', 'false');
+      arrange.addEventListener('click', function (e) { e.preventDefault(); if (taskbarArrangement && taskbarArrangement.dock === dock) taskbarArrangement.close(); else arrangeTaskbar(dock); }); region.insertAdjacentElement('afterend', arrange);
     } else if (!taskbarReorderEnabled() && arrange) arrange.remove();
     if (!dock || !bar.getClientRects().length) return;
+    bar.toggleAttribute('data-win-bar-full-stack', layer.getAttribute('data-win-taskbar-stacks') === 'full');
     if (layer.getAttribute('data-win-taskbar-stacks') === 'full') {
       if (fullStackHeld(bar, dock)) { dock.__stackFitPending = true; return; }
       dock.__stackFitPending = false;
@@ -5040,103 +5940,177 @@
       var next = measure.empty ? false : stacked ? measure.spare + 1 < measure.reserve : measure.over;
       if (next !== stacked) { dock.__stackFull = next; renderDocks(dock); }
     }
+    bar.removeAttribute('data-win-bar-glyphs'); bar.removeAttribute('data-win-pins-folded');
     var more = bar.querySelector(':scope > .win-bar-more');
-    var tabs = Array.prototype.slice.call(dock.querySelectorAll(':scope > :is([data-win-tab], [data-win-stack])'));
-    tabs.forEach(function (t) { t.removeAttribute('data-win-tab-over'); t.removeAttribute('data-win-tab-squeeze'); });
+    var tabs = Array.prototype.slice.call(dock.querySelectorAll(':scope > :is([data-win-tab], [data-win-stack], [data-win-pin])'));
+    var authored = Array.from((region === dock ? bar : region).children).filter(function (n) { return n.matches('.btn:has(.win-bar-label)'); });
+    tabs = authored.concat(tabs);
+    if (region !== dock) tabs.sort(function (a, b) { return (parseFloat(getComputedStyle(a).order) || 0) - (parseFloat(getComputedStyle(b).order) || 0); });
+    tabs.forEach(function (t) { t.removeAttribute('data-win-tab-over'); t.removeAttribute('data-win-tab-squeeze'); t.removeAttribute('data-win-tab-glyph'); });
+    bar.removeAttribute('data-win-actions-folded'); bar.removeAttribute('data-win-pins-collapsed');
+    if (more) { more.hidden = true; more.removeAttribute('data-win-tab-glyph'); }
     bar.removeAttribute('data-win-bar-compact');
     /* Each button shrinks to 120px, or its own width where that is less,
        so a short title is never padded out. */
     dock.setAttribute('data-win-dock-measure', '');
-    tabs.forEach(function (t) { t.style.setProperty('--win-tab-natural', Math.ceil(t.getBoundingClientRect().width) + 'px'); });
+    /* Preserve fractional CSS widths so a later measurement cannot enlarge
+       an unchanged active entry through its natural-width minimum. */
+    tabs.forEach(function (t) { t.style.setProperty('--win-tab-natural', t.getBoundingClientRect().width + 'px'); });
     dock.removeAttribute('data-win-dock-measure');
-    function finished() {
-      if (more && more.hidden) {
-        var menuFocus = more.hasAttribute('data-menu-for') && document.activeElement && document.activeElement.closest('.context-menu');
-        more.__over = []; refreshStackContext();
-        if (menuFocus) recoverStackFocus(dock, '', null);
-      }
-      if (stackPopup && stackPopup.button.parentElement === dock && !stackPopup.button.getClientRects().length) stackPopup.close(true);
+    var compactFirst = bar.querySelector(':scope > .status-area[data-status-compact-priority="first"]');
+    if (compactFirst) {
+      var natural = barTabMeasure(region, dock, tabs, false);
+      if (dock.__stackFull || natural.need > natural.room + 0.5) bar.setAttribute('data-win-bar-compact', '');
     }
-    if (more) more.hidden = true;
-    var over = function () { return dock.scrollWidth > dock.clientWidth + 1; };
-    /* A status area that folds decides the tray's steps itself, on
-       reserved widths. */
-    var foldArea = bar.querySelector(':scope > .status-area[data-status-fold]');
-    if (foldArea) {
-      if (fitStatus(bar, dock, foldArea, tabs)) bar.setAttribute('data-win-bar-compact', '');
-      if (!over()) { finished(); return; }
-    }
-    else if (!over()) { finished(); return; }
-    bar.setAttribute('data-win-bar-compact', '');
-    /* A tray item showing its glyph alone keeps its words as its name. */
-    bar.querySelectorAll(':scope > .status-area .status-item').forEach(function (it) {
-      if (!it.hasAttribute('aria-label') && !it.hasAttribute('title')) it.setAttribute('aria-label', it.textContent.trim());
-    });
-    if (!over()) { finished(); return; }
-    if (!more) {
-      more = document.createElement('button');
-      more.type = 'button';
-      more.className = 'win-tab win-bar-more';
-      more.setAttribute('aria-haspopup', 'menu');
-      more.addEventListener('click', function () { openMore(more); });
-      dock.insertAdjacentElement('afterend', more);
-    }
-    more.hidden = false;
-    var gone = [];
-    var order = tabs.slice().reverse().filter(function (t) { return t.getAttribute('aria-current') !== 'true'; });
-    for (var i = 0; i < order.length && over(); i++) { order[i].setAttribute('data-win-tab-over', ''); gone.unshift(order[i]); }
-    /* The front window's button, alone, may still be too wide for what is
-       left; it then shrinks below its floor, its title cut further
-       (0.82.1). */
-    if (over()) tabs.forEach(function (t) { if (!t.hasAttribute('data-win-tab-over')) t.setAttribute('data-win-tab-squeeze', ''); });
-    more.__over = gone;
-    var stacked = gone.some(function (t) { return t.hasAttribute('data-win-stack'); });
-    var total = gone.reduce(function (n, t) { return n + (t.hasAttribute('data-win-stack') ? groupMembers(t.getAttribute('data-win-stack'), dock).length : 1); }, 0);
-    var words = stacked ? stackText('more-stacks', '{entries} more ({windows} windows)', { entries: gone.length, windows: total }) : text('more-windows', '{n} more').replace('{n}', gone.length);
-    more.textContent = words;
-    more.setAttribute('aria-label', stacked ? stackText('more-stacks-name', '{entries} more entries, {windows} windows', { entries: gone.length, windows: total }) : text('more-windows-name', '{n} more windows').replace('{n}', gone.length));
-    refreshStackContext(); finished();
+    fitNavigationBar(bar, region, dock, tabs, authored, arrange, more);
   }
 
-  function openMore(more) {
-    if (!window.pudlMenu || !window.pudlMenu.openAt) return;
-    function moreRows() {
-      if (more.hidden || !more.isConnected) return [];
-      var rows = (more.__over || []).filter(function (t) { return t.isConnected; }).map(function (t) {
-        var label = (t.getAttribute('aria-label') || t.textContent).trim();
-        if (t.hasAttribute('data-win-stack')) {
-          var group = t.getAttribute('data-win-stack'), dock = t.parentElement, items = [];
-          groupMembers(group, dock).forEach(function (k) {
-            var mark = document.createElement('a'); windowMark(mark, k);
-            items.push({ id: 'window-' + k, label: mark.getAttribute('aria-label'), run: function () { activateStackRow(k); } });
-            items.push({ id: 'commands-' + k, label: stackText('stack-window-commands', 'Commands for {title}', { title: fullTitle(k) }), items: menuCommands(k).concat(contentCommands(wins[k], k)) });
-          });
-          return { id: 'group-' + group, label: label, items: items.concat(['-']).concat(stackCommands(group, dock)) };
-        }
-        return { id: t.getAttribute('data-win-tab'), label: label, run: function () { t.click(); } };
-      });
-      if (taskbarReorderEnabled()) { if (rows.length) rows.push('-'); rows.push({ id: 'arrange', label: text('taskbar-arrange', 'Arrange taskbar'), run: function () { arrangeTaskbar(more.parentElement.querySelector('[data-win-dock]')); } }); }
-      return rows;
+  function navigationMark(tab) {
+    var mark = document.createElement('span'); mark.className = 'glyph';
+    mark.style.setProperty('--glyph', 'var(--glyph-' + (tab.classList.contains('minimized') ? 'ring' : 'circle') + ')');
+    mark.setAttribute('role', 'img'); mark.setAttribute('aria-label', tab.classList.contains('minimized') ? text('minimized', 'Minimized') : text('window-open', 'Open'));
+    return mark;
+  }
+
+  function navigationRows(tabs, owner) {
+    return tabs.filter(function (t) { return t.isConnected; }).map(function (t) {
+      var label = (t.getAttribute('aria-label') || t.textContent).trim();
+      var icon = Array.from(t.querySelectorAll('.win-item-icon, .win-item-glyph, .glyph'));
+      if (t.hasAttribute('data-win-stack')) {
+        var group = t.getAttribute('data-win-stack'), dock = t.parentElement;
+        var items = [];
+        groupMembers(group, dock).forEach(function (k) {
+          var mark = document.createElement('a'); windowMark(mark, k);
+          items.push({ id: 'window-' + k, label: mark.getAttribute('aria-label'), run: function () { activateStackRow(k); } });
+          items.push({ id: 'commands-' + k, label: stackText('stack-window-commands', 'Commands for {title}', { title: fullTitle(k) }), items: menuCommands(k).concat(contentCommands(wins[k], k)) });
+        });
+        return { id: 'group-' + group, label: label, icon: icon, source: t, navigationOwner: owner, items: items.concat(['-']).concat(stackCommands(group, dock)) };
+      }
+      var id = t.getAttribute('data-win-pin'), d = id && taskbarDestinations.get(id);
+      return { id: entryId(t) || t.id || 'authored-' + tabs.indexOf(t), label: label, icon: icon, source: t, navigationOwner: owner,
+        mark: t.hasAttribute('data-win-tab') ? [navigationMark(t)] : [],
+        disabled: t.getAttribute('aria-disabled') === 'true',
+        run: function () {
+          if (d && d.kind === 'menu') { activateDestination(id, owner, 'open'); return; }
+          t.click();
+        } };
+    });
+  }
+
+  function navigationActions(dock) {
+    var rows = [];
+    if (taskbarReorderEnabled()) rows.push({ id: 'arrange', label: text('taskbar-arrange', 'Arrange taskbar'), glyph: 'sort', run: function () { arrangeTaskbar(dock); } });
+    if (anyShowing(state)) rows.push({ id: 'minimize-all', label: text('minimize-all', 'Minimize all'), glyph: 'minimize-all', run: function () { commit(allMinimized(state), false); } });
+    else rows.push({ id: 'restore-all', label: text('restore-all', 'Restore all'), glyph: 'restore-all', disabled: !anyMinimized(state), run: restoreAll });
+    rows.push('-', { id: 'close-all', label: text('close-all', 'Close all windows'), danger: true, disabled: !closable(state).length, run: function () { closable(state).forEach(function (k) { if (state.open.indexOf(k) >= 0) close(k); }); } });
+    return rows;
+  }
+
+  function openNavigation(owner, pins, toggle, last) {
+    if (!window.pudlMenu || !owner.isConnected || !owner.getClientRects().length) return;
+    var bar = owner.closest('.win-bar'), dock = bar.querySelector('[data-win-dock]');
+    function rows() {
+      if (!owner.isConnected || !owner.getClientRects().length) return [];
+      var tabs = Array.from(dock.querySelectorAll(':scope > .win-tab'));
+      if (pins) return navigationRows(tabs.filter(function (t) { return t.hasAttribute('data-win-pin'); }), owner);
+      return navigationActions(dock);
     }
-    var rows = moreRows(); stackContext = { owner: more, dock: more.parentElement.querySelector('[data-win-dock]'), rows: moreRows };
-    var r = more.getBoundingClientRect();
-    var low = (r.top + r.bottom) / 2 > window.innerHeight / 2;
-    window.pudlMenu.openAt(Math.round(r.left), Math.round(low ? r.top - 4 : r.bottom + 4), rows,
-      { owner: more, 'for': more, edges: { top: Math.round(r.top - 4), bottom: Math.round(r.bottom + 4) } });
+    stackContext = { owner: owner, dock: dock, rows: rows };
+    var r = owner.getBoundingClientRect();
+    var panel = window.pudlMenu.openAt(Math.round(r.left), Math.round(r.top > innerHeight / 2 ? r.top - 4 : r.bottom + 4), rows(),
+      { owner: owner, 'for': owner, toggle: !!toggle, label: pins ? text('taskbar-pinned', 'Pinned') : text('taskbar-windows', 'Windows'), edges: { top: Math.round(r.top - 4), bottom: Math.round(r.bottom + 4) } });
+    if (panel && last) { var choices = Array.from(panel.querySelectorAll(':scope > .menu-action:not([aria-disabled="true"])')); if (choices.length) choices[choices.length - 1].focus(); }
+  }
+
+  function fitNavigationBar(bar, region, dock, tabs, authored, arrange, windows) {
+    bar.setAttribute('data-win-bar-priority', '');
+    bar.removeAttribute('data-win-taskbar-scroll');
+    bar.removeAttribute('data-win-actions-folded'); bar.removeAttribute('data-win-pins-collapsed');
+    tabs.forEach(function (t) { t.removeAttribute('data-win-tab-glyph'); });
+    var heading = dock.querySelector('.win-taskbar-heading'), pinButton = heading && heading.querySelector('.win-pins-more');
+    if (heading && !pinButton) {
+      pinButton = document.createElement('button'); pinButton.type = 'button'; pinButton.className = 'icon-btn win-pins-more';
+      pinButton.setAttribute('aria-label', text('taskbar-pinned', 'Pinned')); pinButton.title = text('taskbar-pinned', 'Pinned'); pinButton.setAttribute('aria-haspopup', 'menu'); pinButton.setAttribute('data-menu-toggle', '');
+      pinButton.innerHTML = '<span class="glyph" aria-hidden="true" style="--glyph:var(--glyph-pin)"></span>';
+      pinButton.addEventListener('click', function () { openNavigation(pinButton, true, true); });
+      pinButton.addEventListener('keydown', function (e) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openNavigation(pinButton, true, false, e.key === 'ArrowUp'); } });
+      heading.appendChild(pinButton);
+    }
+    if (windows) { windows.hidden = true; windows.removeAttribute('data-win-tab-glyph'); }
+    var bulk = '[data-win-back], [data-win-restore], [data-win-close-all]';
+    Array.from(bar.children).forEach(function (n) {
+      var controls = Array.from(n.querySelectorAll('button,a[href],input,select'));
+      if (controls.length && Array.from(n.childNodes).every(function (c) { return c.nodeType === 3 ? !c.textContent.trim() : c.nodeType === 1 && c.matches(bulk); })) n.setAttribute('data-win-bulk-only', '');
+      else n.removeAttribute('data-win-bulk-only');
+    });
+    function over() { return region.scrollWidth > region.clientWidth + 1; }
+    function ensureWindows() {
+      if (!windows) {
+        windows = document.createElement('button'); windows.type = 'button'; windows.className = 'win-tab win-bar-more win-bar-windows';
+        windows.innerHTML = '<span class="glyph" aria-hidden="true" style="--glyph:var(--glyph-window)"></span><span class="win-bar-label"></span>';
+        windows.setAttribute('aria-haspopup', 'menu'); windows.setAttribute('data-menu-toggle', ''); windows.setAttribute('aria-label', text('taskbar-windows', 'Windows')); windows.title = text('taskbar-windows', 'Windows');
+        setText(windows.querySelector('.win-bar-label'), text('taskbar-windows', 'Windows'));
+        windows.addEventListener('click', function () { openNavigation(windows, false, true); });
+        windows.addEventListener('keydown', function (e) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openNavigation(windows, false, false, e.key === 'ArrowUp'); } });
+        bar.appendChild(windows);
+      }
+      windows.hidden = false;
+      windows.setAttribute('data-win-tab-glyph', '');
+      bar.setAttribute('data-win-actions-folded', ''); bar.setAttribute('data-win-pins-folded', '');
+    }
+    /* Group fixed actions before spending the current window's space. */
+    var measured = barTabMeasure(region, dock, tabs, false);
+    if (over() || measured.need > measured.room * .85) ensureWindows();
+    var foldArea = bar.querySelector(':scope > .status-area[data-status-fold]');
+    if (foldArea && fitStatus(bar, dock, foldArea, tabs)) bar.setAttribute('data-win-bar-compact', '');
+    function fold(t) { t.setAttribute('data-win-tab-glyph', ''); bar.setAttribute('data-win-bar-glyphs', ''); }
+    var current = tabs.find(function (t) { return t.getAttribute('aria-current') === 'true'; });
+    var ordinary = tabs.filter(function (t) { return !t.hasAttribute('data-win-pin') && t !== current; });
+    var pins = tabs.filter(function (t) { return t.hasAttribute('data-win-pin') && t !== current; });
+    if (over()) ordinary.forEach(fold);
+    if (over()) pins.forEach(fold);
+    if (over()) ensureWindows();
+    var gone = [];
+    if (over() && pins.length && pinButton) {
+      bar.setAttribute('data-win-pins-collapsed', '');
+      pins.forEach(function (t) { t.setAttribute('data-win-tab-over', ''); gone.push(t); });
+    }
+    if (over() && current) { current.setAttribute('data-win-tab-squeeze', ''); }
+    if (over() && current) fold(current);
+    if (over()) {
+      bar.setAttribute('data-win-taskbar-scroll', '');
+      if (current) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    if (over() && windows) windows.setAttribute('data-win-tab-glyph', '');
+    if (pinButton) { setAttr(pinButton, 'aria-label', text('taskbar-pinned', 'Pinned')); setAttr(pinButton, 'title', text('taskbar-pinned', 'Pinned')); }
+    if (windows) { setAttr(windows, 'aria-label', text('taskbar-windows', 'Windows')); setAttr(windows, 'title', text('taskbar-windows', 'Windows')); setText(windows.querySelector('.win-bar-label'), text('taskbar-windows', 'Windows')); }
+    if (pinButton) setAttr(pinButton, 'aria-expanded', String(pinButton.hasAttribute('data-menu-for')));
+    if (windows) setAttr(windows, 'aria-expanded', String(windows.hasAttribute('data-menu-for')));
+    if (gone.indexOf(document.activeElement) >= 0) (document.activeElement.hasAttribute('data-win-pin') && pinButton && pinButton.getClientRects().length ? pinButton : windows).focus({ preventScroll: true });
+    if (stackPopup && stackPopup.button.parentElement === dock && !stackPopup.button.getClientRects().length) stackPopup.close(true);
+    refreshStackContext();
+    if ((windows === document.activeElement && windows.hidden) || (pinButton === document.activeElement && !pinButton.getClientRects().length)) {
+      var target = current && current.getClientRects().length ? current : Array.from(bar.querySelectorAll('button,a[href]')).find(function (n) { return !n.disabled && n.getAttribute('aria-disabled') !== 'true' && n.getClientRects().length; });
+      if (target) target.focus({ preventScroll: true });
+      else { bar.tabIndex = -1; bar.focus({ preventScroll: true }); }
+    }
   }
 
   var barsSoon = null;
   function fitBarsSoon() { if (barsSoon) barsSoon(); }
   function watchBars() {
-    var pending = 0;
+    var pending = 0, barNodes = [];
     var soon = function () { if (!pending) pending = requestAnimationFrame(function () { pending = 0; measureBars(); document.querySelectorAll('.win-bar').forEach(fitBar); }); };
     barsSoon = soon;
     var ro = window.ResizeObserver ? new ResizeObserver(soon) : null;
     var mo = new MutationObserver(soon);
+    var content = new MutationObserver(soon);
     var watch = function () {
-      document.querySelectorAll('.win-bar').forEach(function (b) {
-        if (ro) { ro.observe(b); b.querySelectorAll(':scope > .status-area').forEach(function (s) { ro.observe(s); }); }
+      barNodes = Array.from(document.querySelectorAll('.win-bar'));
+      barNodes.forEach(function (b) {
+        if (ro) { ro.observe(b); b.querySelectorAll(':scope > .status-area, :scope > [data-win-bar-items], :scope > .btn').forEach(function (s) { ro.observe(s); }); }
         mo.observe(b, { attributes: true, attributeFilter: ['data-win-bar-edge', 'hidden', 'class', 'style'] });
+        content.observe(b, { childList: true, subtree: true, characterData: true });
       });
       soon();
     };
@@ -5149,10 +6123,13 @@
        never reach document. Their ownership marker still reports closure. */
     new MutationObserver(soon).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-menu-for'] });
     if (document.fonts) {
-      /* Only full mode measures hypothetical ordinary buttons after fonts load.
-         Other modes must not rescan bars for unrelated application text. */
-      var fontsChanged = function () { if (layer.getAttribute('data-win-taskbar-stacks') === 'full') soon(); };
-      document.fonts.ready.then(fontsChanged); document.fonts.addEventListener('loadingdone', fontsChanged);
+      /* Every priority-folded bar caches natural text widths. A font swap
+         invalidates those measurements even when the bar itself stays fixed. */
+      var fontsChanged = function () { if (barNodes.some(function (bar) { return bar.isConnected; })) soon(); };
+      /* Each loading cycle has its own ready promise. Some engines expose
+         loading before loadingdone, so completion cannot depend on that event. */
+      var fontsLoading = function () { document.fonts.ready.then(fontsChanged); };
+      fontsLoading(); document.fonts.addEventListener('loading', fontsLoading); document.fonts.addEventListener('loadingdone', fontsChanged);
     }
   }
 
@@ -5194,9 +6171,22 @@
       return;
     }
 
+    var pinControl = e.target.closest('[data-win-pin-toggle]');
+    if (pinControl) { e.preventDefault(); pinTaskbar(pinControl.getAttribute('data-win-pin-toggle')); return; }
+    var pin = e.target.closest('[data-win-pin]');
+    if (pin) {
+      var id = pin.getAttribute('data-win-pin'), destination = taskbarDestinations.get(id);
+      if (!destination) { e.preventDefault(); return; }
+      if (pin.hasAttribute('data-win-stack')) return;
+      if (!pin.hasAttribute('data-win-tab')) {
+        if (!activateDestination(id, pin, 'open') || !destination.href) e.preventDefault();
+        return;
+      }
+    }
     var tab = e.target.closest('[data-win-tab]');
     if (tab) {
       e.preventDefault();
+      windowChoice++;
       var st = tabbed(state, tab.getAttribute('data-win-tab'));
       commit(st, false);
       if (st.top) focusWindow(st.top);
@@ -5244,14 +6234,49 @@
     }
   }
 
+  function holdContentActivation(e, el, key) {
+    if (heldActivation) heldActivation.end();
+    var target = e.target;
+    var observer = new MutationObserver(function () {
+      if (!target.isConnected || !el.isConnected || !layer.isConnected) end();
+    });
+    function released(event) {
+      if (event.pointerId !== e.pointerId) return;
+      end();
+      /* Pointer Events 4.2.12.3 retains the down/up targets for click.
+         Fronting changes geometry, without replacing their nodes/ancestry. */
+      if (target.isConnected && el.isConnected && layer.contains(el) && wins[key] === el &&
+          state.top !== key && !isHidden(state, key)) commit(fronted(state, key), false);
+    }
+    function focus(event) { if (!el.contains(event.target)) end(); }
+    function end() {
+      document.removeEventListener('pointerup', released, true);
+      document.removeEventListener('pointercancel', released, true);
+      document.removeEventListener('pointerdown', end, true);
+      document.removeEventListener('keydown', end, true);
+      document.removeEventListener('focusin', focus, true);
+      window.removeEventListener('blur', end);
+      window.removeEventListener('pagehide', end);
+      observer.disconnect();
+      if (heldActivation && heldActivation.end === end) heldActivation = null;
+    }
+    heldActivation = { key: key, end: end };
+    document.addEventListener('pointerup', released, true);
+    document.addEventListener('pointercancel', released, true);
+    document.addEventListener('pointerdown', end, true);
+    document.addEventListener('keydown', end, true);
+    document.addEventListener('focusin', focus, true);
+    window.addEventListener('blur', end);
+    window.addEventListener('pagehide', end);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
   function onPointerDown(e) {
     if (e.button !== 0) return;
     var el = e.target.closest('.win');
     if (!el || !layer.contains(el)) return;
     var key = el.getAttribute('data-win');
-
-    /* A press anywhere in a window raises it at once, before any drag. */
-    if (state.top !== key) commit(fronted(state, key), false);
+    windowChoice++;
 
     /* A press on the frame or the title bar is cancelled below, so that a
        drag selects no text, and a cancelled press moves no focus, so the
@@ -5260,6 +6285,7 @@
        usual. */
     var handle = e.target.closest('.win-rh');
     if (handle) {
+      if (state.top !== key) commit(fronted(state, key), false);
       e.preventDefault();
       focusWindow(key);
       gesture({ currentTarget: handle, pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY },
@@ -5270,10 +6296,15 @@
        included; a press that does not move stays a click on the link. */
     var head = e.target.closest('.win-head');
     if (head && !e.target.closest('button, input, select, textarea, .win-chrome')) {
+      if (state.top !== key) commit(fronted(state, key), false);
       e.preventDefault();
       focusWindow(key);
       gesture({ currentTarget: head, pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY }, key, null);
+      return;
     }
+    /* Content keeps its geometry until the release target is selected.
+       Release fronts even without click; click capture also handles activation. */
+    holdContentActivation(e, el, key);
   }
 
   function onDoubleClick(e) {
@@ -5287,10 +6318,14 @@
   function onFocusIn(e) {
     var el = e.target.closest && e.target.closest('.win');
     if (!el || !layer.contains(el)) return;
+    if (el.hasAttribute('data-win-restoring')) return;
     var key = el.getAttribute('data-win');
     /* Remembered, so that bringing the window forward later gives focus
        back to what had it. */
     if (!e.target.closest('.menu-panel')) lastFocus[key] = e.target;
+    /* This is a held-window activation policy, independent of focus origin.
+       Matching release/cancel removes it before release-target handlers. */
+    if (heldActivation && heldActivation.key === key) return;
     if (state.top !== key && !isHidden(state, key)) commit(fronted(state, key), false);
   }
 
@@ -5308,8 +6343,10 @@
   }
 
   function init() {
+    taskbarProviders.set('pudl-site-menus', { resolve: resolveSiteMenu, pinnable: true });
     layer = document.querySelector('[data-win-layer]');
     if (!layer) return;
+    watchLayerSize();
     srcTemplate = layer.getAttribute('data-win-src') || '';
     /* The layer names the default windows, not the windows themselves,
        because a default window the address has closed is not in the page. */
@@ -5328,14 +6365,25 @@
     inner.setAttribute('aria-hidden', 'true');
     layer.appendChild(inner);
 
+    var initialFailures = [];
     layer.querySelectorAll(':scope > .win[data-win]').forEach(function (el) {
-      if (KEY_RE.test(el.getAttribute('data-win'))) adopt(el);
+      var key = el.getAttribute('data-win');
+      if (KEY_RE.test(key)) {
+        el.setAttribute('data-win-restoring', '');
+        try { adopt(el, 'initial'); }
+        catch (err) { initialFailures.push(key); el.remove(); if (window.console) console.warn('pudl-windows:', err.message); }
+      }
       else el.remove();
     });
     zOrder = Object.keys(wins);
 
     layer.addEventListener('click', function (e) {
-      if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); }
+      if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); return; }
+      if (e.button !== 0) return;
+      var el = e.target.closest && e.target.closest('.win');
+      if (!el || !layer.contains(el)) return;
+      var key = el.getAttribute('data-win');
+      if (state.top !== key && !isHidden(state, key)) commit(fronted(state, key), false);
     }, true);
     document.addEventListener('click', onClick);
     document.addEventListener('submit', onSubmit);
@@ -5345,6 +6393,7 @@
     layer.addEventListener('dblclick', onSplitterDoubleClick);
     layer.addEventListener('keydown', onSplitterKey);
     layer.addEventListener('focusin', onFocusIn);
+    document.addEventListener('keydown', function (e) { if (e.key === 'Tab' && !e.defaultPrevented) windowChoice++; }, true);
     layer.addEventListener('keydown', function (e) {
       var head = e.target.classList && e.target.classList.contains('win-head') ? e.target : null;
       if (head && layer.contains(head)) onHeadKey(e, head.closest('.win').getAttribute('data-win'));
@@ -5355,8 +6404,12 @@
     watchBars();
     document.addEventListener('pointerdown', dragTaskbar);
     document.addEventListener('keydown', function (e) {
+      var menuPin = e.target.closest && e.target.closest('.win-bar [data-win-pin]'), menuDestination = menuPin && taskbarDestinations.get(menuPin.getAttribute('data-win-pin'));
+      if (!e.defaultPrevented && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && menuDestination && menuDestination.kind === 'menu' && !menuDestination.disabled) {
+        e.preventDefault(); window.pudlMenubar.toggleSiteMenu(menuDestination.menu, menuPin, {open:true,focus:e.key === 'ArrowUp' ? 'last' : 'first'}); return;
+      }
       if (e.defaultPrevented || !taskbarReorderEnabled() || !e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || ['ArrowLeft', 'ArrowRight'].indexOf(e.key) < 0) return;
-      var tab = e.target.closest && e.target.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack])');
+      var tab = e.target.closest && e.target.closest('.win-bar [data-win-dock] > :is([data-win-tab], [data-win-stack], [data-win-pin])');
       if (!tab) return;
       e.preventDefault();
       var rtl = getComputedStyle(tab.parentElement).direction === 'rtl';
@@ -5376,11 +6429,59 @@
        on the layer or the dock turns it off. */
     document.addEventListener('pudl:contextmenu', function (e) {
       if (e.defaultPrevented || !e.detail || (e.detail.count && e.detail.count())) return;
+      var navigationRow = e.target && e.target.closest && e.target.closest('.context-menu .menu-action');
+      var navigationModel = navigationRow && navigationRow._row;
+      if (navigationModel && navigationModel.navigationOwner && navigationModel.source && navigationModel.source.matches('[data-win-pin],[data-win-tab],[data-win-stack]')) {
+        var source = navigationModel.source, navigationOwner = navigationModel.navigationOwner, sourceRows = [];
+        var sourceDetail = { x: e.detail.x, y: e.detail.y, keyboard: e.detail.keyboard, target: source,
+          add: function (rows) { sourceRows = sourceRows.concat(Array.isArray(rows) ? rows : [rows]); },
+          count: function () { return sourceRows.length; }, mark: function () {}, anchor: function () {} };
+        stackContext = null;
+        source.dispatchEvent(new CustomEvent('pudl:contextmenu', { bubbles: true, cancelable: true, detail: sourceDetail }));
+        var sourceContext = stackContext;
+        if (sourceRows.length) {
+          stackContext = { owner: navigationOwner, dock: source.parentElement, rows: function () { return !source.isConnected ? [] : sourceContext ? sourceContext.rows() : sourceRows; } };
+          e.detail.add(sourceRows); if (e.detail.mark) e.detail.mark(navigationOwner); if (e.detail.anchor) e.detail.anchor(navigationOwner);
+        }
+        return;
+      }
+      var destinationRow = e.target && e.target.closest && e.target.closest('[data-win-pin-target]');
+      if (destinationRow) {
+        var commands = destinationRowCommands(destinationRow);
+        if (commands.length) {
+          stackContext = { owner: destinationRow, rows: function () { return destinationRowCommands(destinationRow); } };
+          e.detail.add(commands); if (e.detail.mark) e.detail.mark(destinationRow); if (e.detail.anchor) e.detail.anchor(destinationRow);
+        }
+        return;
+      }
+      var pin = e.target && e.target.closest && e.target.closest('[data-win-pin]');
+      if (pin && !pin.closest('[data-win-tab-menu="off"]') && layer.getAttribute('data-win-tab-menu') !== 'off') {
+        function pinRows() {
+          var id = pin.getAttribute('data-win-pin');
+          if (!taskbarDestinations.has(id) || taskbarPins.indexOf(id) < 0) return [];
+          var members = pinMembers(id, pin.parentElement), rows, order = taskbarOrderGroup(pin.parentElement, pinToken(id));
+          if (members.length === 1) rows = taskbarWindowCommands(members[0], order);
+          else {
+            var taskbar = order.concat(destinationCommands(id));
+            if (members.length > 1) rows = taskbarCommandGroups([taskbar, stackCommands(pinToken(id), pin.parentElement)]);
+            else {
+              var destination = taskbarDestinations.get(id);
+              rows = taskbarCommandGroups([taskbar, [{ id: 'taskbar-open', label: text('taskbar-open', 'Open'), glyph: destination.glyph, href: destination.href || undefined, disabled: destination.disabled || taskbarPending.has(id), run: function () {
+                if (activateDestination(id, pin, 'open') && destination.href) location.assign(destination.href);
+              } }]]);
+            }
+          }
+          return rows;
+        }
+        stackContext = { owner: pin, dock: pin.parentElement, group: pinToken(pin.getAttribute('data-win-pin')), rows: pinRows };
+        e.detail.add(pinRows()); if (e.detail.mark) e.detail.mark(pin); if (e.detail.anchor) e.detail.anchor(pin); return;
+      }
       var stack = e.target && e.target.closest && e.target.closest('[data-win-stack]');
       if (stack && !stack.closest('[data-win-tab-menu="off"]') && layer.getAttribute('data-win-tab-menu') !== 'off') {
-        var stackDock = stack.parentElement, group = stack.getAttribute('data-win-stack'), commands = stackCommands(group, stackDock);
-        if (taskbarReorderEnabled()) commands.push('-', { label: text('taskbar-order', 'Taskbar order'), items: taskbarOrderCommands(stackDock, 'group:' + group) });
-        stackContext = { owner: stack, dock: stackDock, group: group, rows: function () { return groupMembers(group, stackDock).length ? stackCommands(group, stackDock).concat(taskbarReorderEnabled() ? ['-', { label: text('taskbar-order', 'Taskbar order'), items: taskbarOrderCommands(stackDock, 'group:' + group) }] : []) : []; } };
+        var stackDock = stack.parentElement, group = stack.getAttribute('data-win-stack');
+        function stackRows() { return groupMembers(group, stackDock).length ? taskbarCommandGroups([taskbarOrderGroup(stackDock, 'group:' + group), stackCommands(group, stackDock)]) : []; }
+        var commands = stackRows();
+        stackContext = { owner: stack, dock: stackDock, group: group, rows: stackRows };
         e.detail.add(commands); if (e.detail.mark) e.detail.mark(stack); if (e.detail.anchor) e.detail.anchor(stack); return;
       }
       var tab = e.target && e.target.closest && e.target.closest('[data-win-tab], [data-dock-key], [data-dock-menu]');
@@ -5389,25 +6490,13 @@
       if (!wins[key]) return;
       function windowRows() {
         if (!wins[key]) return [];
-      var all = menuCommands(key);
-      var own = all.filter(function (c) { return !c.items && c.id !== 'close'; });
-      var lists = all.filter(function (c) { return c.items; });
-      var close = all.filter(function (c) { return c.id === 'close'; });
-      var content = contentCommands(wins[key], key);
-      var rows = [];
-      var taskbarDock = tab.closest('.win-bar [data-win-dock]');
-      if (taskbarReorderEnabled() && tab.hasAttribute('data-win-stack-row') && stackPopup) rows.push({ label: text('taskbar-order', 'Taskbar order'), items: internalOrderCommands(stackPopup.button.parentElement, key, stackPopup.button.getAttribute('data-win-stack')) });
-      if (taskbarReorderEnabled() && taskbarDock) rows.push({ label: text('taskbar-order', 'Taskbar order'), items: taskbarOrderCommands(taskbarDock, key) });
-      [own, lists, content, close].forEach(function (part) {
-        if (!part.length) return;
-        if (rows.length) rows.push('-');
-        rows = rows.concat(part);
-      });
-        return rows;
+        var order = taskbarOrderGroup(tab.closest('.win-bar [data-win-dock]'), key);
+        if (tab.hasAttribute('data-win-stack-row') && stackPopup) order = taskbarOrderGroup(stackPopup.button.parentElement, key, stackPopup.button.getAttribute('data-win-stack'));
+        return taskbarWindowCommands(key, order);
       }
       var rows = windowRows();
       if (!rows.length) return;
-      if (tab.hasAttribute('data-win-stack-row')) stackContext = { owner: tab, rows: windowRows };
+      stackContext = { owner: tab, dock: tab.closest('.win-bar [data-win-dock]'), rows: windowRows };
       e.detail.add(rows);
       if (e.detail.mark) e.detail.mark(tab);
       if (e.detail.anchor) e.detail.anchor(tab);
@@ -5421,7 +6510,7 @@
     document.addEventListener('pudl:contextmenu', function (e) {
       if (e.defaultPrevented || !e.detail || (e.detail.count && e.detail.count())) return;
       var bar = e.target && e.target.closest && e.target.closest('.win-bar');
-      if (!bar || bar.getAttribute('data-win-bar-menu') === 'off' || e.target.closest('[data-win-tab], [data-win-stack]')) return;
+      if (!bar || bar.getAttribute('data-win-bar-menu') === 'off' || e.target.closest('[data-win-tab], [data-win-stack], [data-win-pin]')) return;
       if (!bar.querySelector('[data-win-dock]')) return;
       var taskbarRows = [
         { label: text('minimize-all', 'Minimize all'), glyph: 'minimize-all', disabled: !anyShowing(state), run: function () { commit(allMinimized(state), false); } },
@@ -5456,22 +6545,54 @@
     /* A side dock moves to the bottom when the layer grows too narrow for
        it, and back when it widens again. */
     function refreshPolicy() {
-      if (syncing || !state.open.length) return;
-      var stamp = String(narrowLayer()) + ':' + (layer.hasAttribute('data-win-dock-splits') ? layer.clientWidth + ',' + layer.clientHeight : '') + ':' + sharedEdges().map(autoCollapsed).join(',') + ':' + Object.keys(roomFor(state)).join(',') + state.open.map(function (k) { return k + ':' + restricted(k); }).join(',');
-      if (stamp === policyStamp) return;
-      policyStamp = stamp;
-      if (cancelGesture) cancelGesture();
-      layer.querySelectorAll('.menu-panel:popover-open').forEach(function (p) { p.hidePopover(); });
-      var focusedWindow = document.activeElement && document.activeElement.closest('.win');
-      apply(state);
-      if (focusedWindow && focusedWindow.hidden) {
-        var focusedKey = focusedWindow.getAttribute('data-win');
-        var railTab = layer.querySelector('[data-dock-key="' + CSS.escape(focusedKey) + '"]');
-        if (railTab) railTab.focus();
-      }
-      layer.dispatchEvent(new CustomEvent('pudl:windows-policy', { bubbles: true }));
+      if (policyDriver) { policyPending = true; return; }
+      if (renderDepth) { policyDeferred = true; return; }
+      policyDriver = true;
+      try {
+        do {
+          policyPending = false;
+          policyDeferred = false;
+          if (syncing || !state.open.length) { policyStamp = null; policyDeferred = true; break; }
+          forgetLayerSize();
+          var stamp = policyIdentity();
+          if (stamp === policyStamp) continue;
+          if (cancelGesture) cancelGesture();
+          layer.querySelectorAll('.menu-panel:popover-open').forEach(function (p) { p.hidePopover(); });
+          if (syncing || !state.open.length) { policyStamp = null; policyDeferred = true; break; }
+          forgetLayerSize();
+          stamp = policyIdentity();
+          var owner = { generation: policyGeneration, interrupted: false, failed: false };
+          policyOwner = owner;
+          var focusedWindow = document.activeElement && document.activeElement.closest('.win');
+          apply(state, owner);
+          if (focusedWindow && focusedWindow.hidden) {
+            var focusedKey = focusedWindow.getAttribute('data-win');
+            var railTab = layer.querySelector('[data-dock-key="' + CSS.escape(focusedKey) + '"]');
+            if (railTab) railTab.focus();
+          }
+          forgetLayerSize();
+          var complete = !owner.interrupted && !owner.failed && owner.generation === policyGeneration &&
+            !syncing && state.open.length && stamp === policyIdentity();
+          policyOwner = null;
+          if (owner.failed) { policyStamp = null; policyPending = false; policyDeferred = false; break; }
+          if (!complete) { policyStamp = null; policyPending = true; continue; }
+          policyStamp = stamp;
+          /* Completion listeners can invalidate this identity. Keep the
+             driver guarded until their finite follow-up work is drained. */
+          layer.dispatchEvent(new CustomEvent('pudl:windows-policy', { bubbles: true }));
+        } while (policyPending);
+      } catch (error) {
+        policyStamp = null;
+        policyPending = false;
+        policyDeferred = false;
+        throw error;
+      } finally { policyOwner = null; policyDriver = false; }
     }
-    window.addEventListener('resize', refreshPolicy);
+    function policyIdentity() {
+      return String(narrowLayer()) + ':' + (layer.hasAttribute('data-win-dock-splits') ? layer.clientWidth + ',' + layer.clientHeight : '') + ':' + sharedEdges().map(autoCollapsed).join(',') + ':' + Object.keys(roomFor(state)).join(',') + state.open.map(function (k) { return k + ':' + restricted(k); }).join(',');
+    }
+    resumePolicy = refreshPolicy;
+    window.addEventListener('resize', function () { forgetLayerSize(); refreshPolicy(); });
     var policyFrame = 0;
     if (window.ResizeObserver) new ResizeObserver(function () {
       if (!layer.hasAttribute('data-win-dock-splits')) { refreshPolicy(); return; }
@@ -5479,13 +6600,50 @@
     }).observe(layer);
     new MutationObserver(refreshPolicy).observe(layer, { subtree: true, attributes: true,
       attributeFilter: ['data-win-narrow', 'data-win-narrow-width', 'data-win-size', 'data-win-dock-rail-width', 'data-win-dock-collapse-height', 'data-win-room'] });
-    new MutationObserver(function () {
-      Object.keys(wins).forEach(function (key) { titleState(wins[key]); });
-      document.querySelectorAll('[data-win-tab]').forEach(function (tab) { windowMark(tab, tab.getAttribute('data-win-tab')); });
+    /* A change to a window's own marks redraws that window's title state
+       and its own tabs, and leaves every other window alone (0.108.0); an
+       application whose windows run agents changes them many times a
+       second. Any other change here, to a window's picture, its group or
+       its pin, or to the layer, can move or regroup the tabs, so the docks
+       are drawn again whole. A write of the value an attribute already had
+       changes nothing and is passed over. */
+    var MARKS = ['data-win-attention', 'data-win-count', 'data-win-count-label', 'data-win-running', 'data-win-state', 'data-win-lifecycle', 'data-win-state-label', 'data-win-state-detail', 'data-win-progress'];
+    new MutationObserver(function (records) {
+      var marked = new Set(), whole = false;
+      records.forEach(function (r) {
+        if (r.target.getAttribute(r.attributeName) === r.oldValue) return;
+        var key = r.target.getAttribute('data-win');
+        if (MARKS.indexOf(r.attributeName) >= 0 && key && wins[key] === r.target) marked.add(key);
+        else whole = true;
+      });
+      if (whole) {
+        Object.keys(wins).forEach(function (key) { titleState(wins[key]); });
+        document.querySelectorAll('[data-win-tab]').forEach(function (tab) { windowMark(tab, tab.getAttribute('data-win-tab')); });
+        if (taskbarDrag) taskbarDrag.cancel();
+        renderDocks(); fitBarsSoon(); renderDockGroups(); if (taskbarArrangement) taskbarArrangement.refresh();
+        refreshStackContext();
+        if (picking && switchPanel && switchPanel.matches(':popover-open')) switchRows();
+        return;
+      }
+      if (!marked.size) return;
+      var keys = Array.from(marked);
+      keys.forEach(function (key) { titleState(wins[key]); });
+      /* Tabs in a dock are drawn by renderDocks, with their own titles. */
+      document.querySelectorAll(keys.map(function (key) { return '[data-win-tab="' + CSS.escape(key) + '"]'; }).join(',')).forEach(function (tab) {
+        if (!tab.parentElement || !tab.parentElement.hasAttribute('data-win-dock')) windowMark(tab, tab.getAttribute('data-win-tab'));
+      });
+      Object.keys(dockGroups).forEach(function (id) {
+        var group = dockGroups[id], touched = false;
+        keys.forEach(function (key) {
+          var tab = group.querySelector('[data-dock-key="' + CSS.escape(key) + '"]');
+          if (tab) { windowMark(tab, key); touched = true; }
+        });
+        if (touched) soonPositionDockMenus(group);
+      });
       if (taskbarDrag) taskbarDrag.cancel();
-      renderDocks(); fitBarsSoon(); renderDockGroups(); if (taskbarArrangement) taskbarArrangement.refresh();
-    }).observe(layer, { subtree: true, attributes: true,
-      attributeFilter: ['data-win-glyph', 'data-win-icon', 'data-win-attention', 'data-win-running', 'data-win-state', 'data-win-lifecycle', 'data-win-state-label', 'data-win-state-detail', 'data-win-progress', 'data-win-group', 'data-win-group-label', 'data-win-group-detail', 'data-win-group-glyph', 'data-win-section', 'data-win-group-open', 'data-win-taskbar-stacks'] });
+      renderDocks(null, marked); fitBarsSoon(); if (taskbarArrangement) taskbarArrangement.refresh();
+    }).observe(layer, { subtree: true, attributes: true, attributeOldValue: true,
+      attributeFilter: ['data-win-glyph', 'data-win-icon', 'data-win-identity-kind', 'data-win-attention', 'data-win-count', 'data-win-count-label', 'data-win-running', 'data-win-state', 'data-win-lifecycle', 'data-win-state-label', 'data-win-state-detail', 'data-win-progress', 'data-win-pinnable', 'data-win-destination-provider', 'data-win-destination', 'data-win-group', 'data-win-group-label', 'data-win-group-detail', 'data-win-group-glyph', 'data-win-section', 'data-win-group-open', 'data-win-taskbar-stacks'] });
     new MutationObserver(function () { if (taskbarDrag) taskbarDrag.cancel(); renderDocks(); fitBarsSoon(); if (taskbarArrangement) taskbarArrangement.refresh(); }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-win-dock-omit-docked'] });
     new MutationObserver(function (records) {
       var changed = records.some(function (record) {
@@ -5510,7 +6668,7 @@
       e.preventDefault();
       var key = dockPeek[edge];
       delete dockPeek[edge];
-      apply(state);
+      applyPeek();
       var tab = layer.querySelector('[data-dock-key="' + CSS.escape(key) + '"]');
       if (tab) tab.focus();
     });
@@ -5522,12 +6680,14 @@
     /* The script interface. Each function does exactly what the matching
        link or button does, the URL and history included, so a project never
        has to click PUDL's own buttons from script. */
-    window.pudlWindows = {
-      open: function (key, opener) { if (KEY_RE.test(key)) open(key, opener || null); },
-      replace: function (oldKey, key) { if (KEY_RE.test(key)) replaceWith(oldKey, key, null); },
+    window.pudlWindows = Object.assign(hostAPI, {
+      visibility: visibility,
+      open: function (key, opener) { return KEY_RE.test(key) ? open(key, opener || null) : Promise.resolve(openResult(key, 'failed', new Error('Invalid window key'))); },
+      replace: function (oldKey, key) { return KEY_RE.test(key) ? replaceWith(oldKey, key, null) : Promise.resolve(openResult(key, 'failed', new Error('Invalid window key'))); },
       rekey: function (oldKey, key, push) { return KEY_RE.test(key) && rekey(oldKey, key, push); },
       raise: function (key) {
         if (!wins[key]) return;
+        windowChoice++;
         commit(raised(state, key), false);
         focusWindow(key);
       },
@@ -5541,6 +6701,15 @@
       dockArrange: dockArrange,
       dockRatio: setDockRatio,
       group: groupMembers,
+      configureTaskbar: configureTaskbar,
+      refreshTaskbarDestinations: refreshTaskbarDestinations,
+      pinTaskbar: pinTaskbar,
+      taskbarState: taskbarPreferences,
+      reorderTaskbarEntry: function (id, destination, dock) {
+        dock = dock || document.querySelector('.win-bar [data-win-dock]');
+        if (!validGroupDock(dock) || !dock.closest('.win-bar') || !destination || typeof destination !== 'object' || Object.keys(destination).length !== 1 || ['before', 'after'].indexOf(Object.keys(destination)[0]) < 0) return false;
+        return reorderEntry(dock, id, destination);
+      },
       reorderTaskbar: reorderTaskbar,
       arrangeTaskbar: function (dock) { return arrangeTaskbar(dock || document.querySelector('.win-bar [data-win-dock]')); },
       dockPresentation: function (edge) { return sharedEdge(edge) ? splitPresentation(state, edge) : null; },
@@ -5589,12 +6758,39 @@
       seen: function (key) { return !!wins[key] && seenWins.has(wins[key]); },
       reload: reload,
       update: update,
-      state: function () { return copy(state); }
-    };
+      state: function () { return copy(state); },
+      /* The window in front of the arrangement, and whether a window is
+         open (0.108.0): what most callers of state() want, without a copy
+         of the whole arrangement. */
+      top: function () { return state.top; },
+      isOpen: function (key) { return state.open.indexOf(key) >= 0; }
+    });
+    /* Every call but those that only report reads the layer's size afresh
+       before it acts, since the page may have resized the layer earlier
+       in the same task. The reports, which a page may ask for every window
+       while it draws a menu, keep the reading. */
+    var REPORTS = ['menuCommands', 'effectivePlacement', 'visibility', 'shown', 'seen', 'state', 'top', 'isOpen', 'detailOf', 'iconOf', 'switcherKeys', 'shareURL', 'taskbarState', 'dockPresentation', 'group'];
+    Object.keys(window.pudlWindows).forEach(function (name) {
+      var fn = window.pudlWindows[name];
+      if (name === 'prepare' || typeof fn !== 'function' || REPORTS.indexOf(name) >= 0) return;
+      window.pudlWindows[name] = function () { forgetLayerSize(); return fn.apply(this, arguments); };
+    });
 
-    sync(false);
+    return sync(false, initialFailures);
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
+  function initialize() {
+    try {
+      var initial = init();
+      Promise.resolve(initial).then(function (result) {
+        finishInitialReadiness({ status: result ? (result.status === 'restored' ? 'ready' : result.status) : 'no-layer', error: result && result.error || null });
+      }, function (error) { finishInitialReadiness({ status: 'failed', error: error }); });
+    } catch (error) {
+      finishInitialReadiness({ status: 'failed', error: error });
+      throw error;
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize);
+  else initialize();
 })();
