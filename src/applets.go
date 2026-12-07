@@ -157,9 +157,12 @@ func (s *Server) appletWindow(ctx context.Context, r *http.Request, key string) 
 		w.Title, w.PageURL, w.Def = "Settings", "/settings", floatingAt(0.12, 0.05, 0.48, 0.86)
 		w.App = &appVM{Kind: "settings", SettingsView: savedView(r), SettingsPlacement: savedReaderPlacement(r), SettingsSide: savedSidebarSide(r)}
 	case key == "privacy" || key == "terms":
-		w.IconGlyph = "document"
+		// Each has a glyph of its own, since a narrow taskbar folds a
+		// window's button to its glyph and two alike could not be told apart.
+		w.IconGlyph = "shield"
 		w.Title, w.PageURL, w.Def = "Privacy policy", "/privacy", floatingAt(0.14, 0.04, 0.6, 0.9)
 		if key == "terms" {
+			w.IconGlyph = "document"
 			w.Title, w.PageURL = "Terms of use", "/terms"
 		}
 		w.App = &appVM{Kind: key}

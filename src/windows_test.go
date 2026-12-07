@@ -261,16 +261,17 @@ func TestRender_WindowFragmentAndStoryPage(t *testing.T) {
 }
 
 // The privacy policy and the terms are each a page and a window, and the
-// Help menu and the About box link to both.
+// Help menu and the About box link to both. Their windows have different
+// glyphs, so their folded taskbar buttons can be told apart.
 func TestRender_LegalPages(t *testing.T) {
 	_, mux := testServer(t)
-	for _, c := range []struct{ path, key, title string }{{"/privacy", "privacy", "Privacy policy"}, {"/terms", "terms", "Terms of use"}} {
+	for _, c := range []struct{ path, key, title, glyph string }{{"/privacy", "privacy", "Privacy policy", "shield"}, {"/terms", "terms", "Terms of use", "document"}} {
 		page := get(t, mux, c.path)
 		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `<h1 class="story-page-title">`+c.title+`</h1>`) || !strings.Contains(page.Body.String(), `<article class="app legal">`) {
 			t.Errorf("%s page: %d", c.path, page.Code)
 		}
 		win := get(t, mux, "/window/"+c.key)
-		if win.Code != http.StatusOK || !strings.Contains(win.Body.String(), `data-win="`+c.key+`"`) || !strings.Contains(win.Body.String(), `data-win-glyph="document"`) {
+		if win.Code != http.StatusOK || !strings.Contains(win.Body.String(), `data-win="`+c.key+`"`) || !strings.Contains(win.Body.String(), `data-win-glyph="`+c.glyph+`"`) {
 			t.Errorf("%s window: %d", c.key, win.Code)
 		}
 		if n := strings.Count(page.Body.String(), `<a href="`+c.path+`" data-win-open="`+c.key+`">`); n < 2 {
