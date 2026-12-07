@@ -152,7 +152,7 @@ The sidebar divider is 18px wide. Collapsing the sidebar retains a gripped edge 
 
 ## PUDL 0.41.0 adoption
 
-The vendored distribution is updated from tag v0.41.0, retaining existing host patches for region refresh, reader assignments, and mobile feed navigation. Reader windows opt into its maximized-only narrow policy, which preserves requested placement in the URL and restores it when the workspace widens. PUDL now controls placement restrictions and menu overflow cues. Reader pane selection uses the mounted single-pane contract, and the 18px article divider and raised menu groups use component tokens. The existing sidebar-collapse work is unchanged.
+The vendored distribution is updated from tag v0.41.0, retaining existing host patches for region refresh, reader assignments, and mobile feed navigation. Reader windows opt into its maximized-only narrow policy, which preserves requested placement in the URL and restores it when the workspace widens. Applet windows opt in too (Paul, 2026-12-07), since one opened from an address at phone width otherwise kept its 360px minimum, ran past the screen's right edge, and wrote a wider placement into the address; Account is left out, because it sizes itself to its content and PUDL does not maximize such a window. PUDL now controls placement restrictions and menu overflow cues. Reader pane selection uses the mounted single-pane contract, and the 18px article divider and raised menu groups use component tokens. The existing sidebar-collapse work is unchanged.
 
 ## PUDL 0.42.0 menu styling
 

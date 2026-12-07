@@ -260,6 +260,19 @@ func TestRender_WindowFragmentAndStoryPage(t *testing.T) {
 	}
 }
 
+// Applet windows maximize on a narrow screen, as readers do, so one opened
+// from an address at phone width stays inside the screen and keeps its
+// saved placement for a wider one.
+func TestRender_AppletWindowsMaximizeWhenNarrow(t *testing.T) {
+	_, mux := testServer(t)
+	for _, key := range []string{"settings", "privacy", "terms"} {
+		win := get(t, mux, "/window/"+key)
+		if win.Code != http.StatusOK || !strings.Contains(win.Body.String(), `data-win="`+key+`"`) || !strings.Contains(win.Body.String(), `data-win-narrow="maximized"`) {
+			t.Errorf("%s window: %d, should opt into maximizing on a narrow screen", key, win.Code)
+		}
+	}
+}
+
 // The privacy policy and the terms are each a page and a window, and the
 // Help menu and the About box link to both. Their windows have different
 // glyphs, so their folded taskbar buttons can be told apart.
